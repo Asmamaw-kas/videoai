@@ -409,17 +409,38 @@ async def msg_receive_screenshot(
         )
         return STATE_SEND_SCREENSHOT
 
-    file_id  = photo[-1].file_id
-    order_id = context.user_data["order_id"]
-    method   = context.user_data["payment_method"]
+    # Guard: if session data is missing, ask user to restart
+    order_id = context.user_data.get("order_id")
+    method   = context.user_data.get("payment_method")
 
-    await db.update_payment(
-        order_id=order_id,
-        payment_method=method,
-        screenshot_file_id=file_id,
-    )
+    if not order_id or not method:
+        logger.error(
+            "Screenshot received but order_id=%s payment_method=%s — user_data lost.",
+            order_id, method
+        )
+        await update.message.reply_text(
+            "⚠️ *የክፍያ መረጃ አልተገኘም።*\n\n"
+            "እባክዎ /start ብለው እንደገና ይጀምሩ።",
+            parse_mode="Markdown",
+        )
+        return ConversationHandler.END
 
-    # አስተዳዳሪዎቹን አሳውቅ
+    file_id = photo[-1].file_id
+
+    try:
+        await db.update_payment(
+            order_id=order_id,
+            payment_method=method,
+            screenshot_file_id=file_id,
+        )
+    except Exception as exc:
+        logger.error("DB update_payment failed: %s", exc)
+        await update.message.reply_text(
+            "⚠️ ችግር ተፈጥሯል። እባክዎ /start ብለው እንደገና ይሞክሩ።",
+        )
+        return ConversationHandler.END
+
+    # Fetch order and notify all admins
     order = await db.get_order(order_id)
     admin_text = (
         f"🔔 *አዲስ ክፍያ – ትዕዛዝ #{order_id}*\n\n"
@@ -432,6 +453,7 @@ async def msg_receive_screenshot(
         f"`/reject {order_id}`"
     )
 
+    admin_notified = False
     for admin_id in config.ADMIN_IDS:
         try:
             await context.bot.send_photo(
@@ -440,10 +462,15 @@ async def msg_receive_screenshot(
                 caption=admin_text,
                 parse_mode="Markdown",
             )
+            admin_notified = True
+            logger.info("Admin %s notified for order #%s", admin_id, order_id)
         except Exception as exc:
-            logger.warning("Could not notify admin %s: %s", admin_id, exc)
+            logger.error("Could not notify admin %s: %s", admin_id, exc)
 
-    # የተጠናቀቀ ማሳወቂያ ለተጠቃሚ
+    if not admin_notified:
+        logger.error("No admin was notified for order #%s — ADMIN_IDS=%s", order_id, config.ADMIN_IDS)
+
+    # Confirm to user
     await update.message.reply_text(
         "🎉 *ስክሪንሾት ተቀብለናል!*\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -619,6 +646,9 @@ def run_flask() -> None:
 async def post_init(app: Application) -> None:
     await db.init_db()
     logger.info("Database initialised.")
+    logger.info("ADMIN_IDS loaded: %s", config.ADMIN_IDS)
+    if not config.ADMIN_IDS:
+        logger.error("⚠️  ADMIN_IDS is empty! Set it in Render environment variables.")
 
 
 def main() -> None:
