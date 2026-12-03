@@ -5,7 +5,6 @@ from config import DB_PATH
 # Schema
 # ---------------------------------------------------------------------------
 
-# Key-value store for bot-wide settings (e.g. instruction image file_id)
 CREATE_SETTINGS_TABLE = """
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
@@ -15,20 +14,35 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE_ORDERS_TABLE = """
 CREATE TABLE IF NOT EXISTS orders (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id         INTEGER NOT NULL,
-    username        TEXT,
-    full_name       TEXT,
-    num_emails      INTEGER NOT NULL,
-    price           INTEGER NOT NULL,
-    emails          TEXT NOT NULL,          -- comma-separated email addresses
-    payment_method  TEXT,                   -- 'CBE' | 'Telebirr'
-    screenshot_file_id TEXT,               -- Telegram file_id of payment screenshot
-    status          TEXT NOT NULL DEFAULT 'pending',
-                                            -- pending | verified | rejected
-    service_link    TEXT,                   -- filled by admin after verification
-    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            INTEGER NOT NULL,
+    username           TEXT,
+    full_name          TEXT,
+    num_emails         INTEGER NOT NULL DEFAULT 1,
+    price              INTEGER NOT NULL,
+    emails             TEXT NOT NULL DEFAULT '',
+    payment_method     TEXT,
+    screenshot_file_id TEXT,
+    status             TEXT NOT NULL DEFAULT 'pending',
+    service_link       TEXT,
+    prompt             TEXT,
+    created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at         DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+
+# Tracks every user: whether they used their one free generation,
+# and their current subscription status.
+CREATE_USERS_TABLE = """
+CREATE TABLE IF NOT EXISTS users (
+    user_id       INTEGER PRIMARY KEY,
+    username      TEXT,
+    full_name     TEXT,
+    free_used     INTEGER NOT NULL DEFAULT 0,   -- 0 = not used, 1 = used
+    sub_status    TEXT    NOT NULL DEFAULT 'none',
+                                                -- none | pending | active
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 )
 """
 
@@ -40,6 +54,16 @@ async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(CREATE_SETTINGS_TABLE)
         await db.execute(CREATE_ORDERS_TABLE)
+        await db.execute(CREATE_USERS_TABLE)
+        # Non-destructive migrations: add columns if they don't exist yet
+        for col, definition in [
+            ("prompt",     "TEXT"),
+            ("num_emails", "INTEGER NOT NULL DEFAULT 1"),
+        ]:
+            try:
+                await db.execute(f"ALTER TABLE orders ADD COLUMN {col} {definition}")
+            except Exception:
+                pass   # column already exists
         await db.commit()
 
 
@@ -67,6 +91,89 @@ async def get_setting(key: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Users
+# ---------------------------------------------------------------------------
+
+async def get_or_create_user(
+    user_id: int,
+    username: str | None,
+    full_name: str,
+) -> dict:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        if row:
+            return dict(row)
+
+        await db.execute(
+            "INSERT INTO users (user_id, username, full_name) VALUES (?, ?, ?)",
+            (user_id, username, full_name),
+        )
+        await db.commit()
+
+        async with db.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row)
+
+
+async def get_user(user_id: int) -> dict | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def mark_free_used(user_id: int) -> None:
+    """Record that the user has consumed their one free generation."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET free_used = 1, updated_at = CURRENT_TIMESTAMP "
+            "WHERE user_id = ?",
+            (user_id,),
+        )
+        await db.commit()
+
+
+async def set_user_sub_status(user_id: int, status: str) -> None:
+    """Set subscription status: none | pending | active."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET sub_status = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE user_id = ?",
+            (status, user_id),
+        )
+        await db.commit()
+
+
+async def get_user_status(user_id: int) -> str:
+    """
+    Returns the status string the Mini App front-end understands:
+      free     — has not used free try yet
+      pending  — payment submitted, awaiting admin approval
+      paid     — active subscription
+    """
+    user = await get_user(user_id)
+    if not user:
+        return "free"
+    if user["sub_status"] == "active":
+        return "paid"
+    if user["sub_status"] == "pending":
+        return "pending"
+    if user["free_used"] == 0:
+        return "free"
+    return "payment_required"
+
+
+# ---------------------------------------------------------------------------
 # Orders
 # ---------------------------------------------------------------------------
 
@@ -74,18 +181,27 @@ async def create_order(
     user_id: int,
     username: str | None,
     full_name: str,
-    num_emails: int,
-    price: int,
-    emails: list[str],
+    num_emails: int = 1,
+    price: int = 0,
+    emails: list[str] | None = None,
+    prompt: str | None = None,
 ) -> int:
-    """Insert a new pending order and return its id."""
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
-            INSERT INTO orders (user_id, username, full_name, num_emails, price, emails)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO orders
+                (user_id, username, full_name, num_emails, price, emails, prompt)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, username, full_name, num_emails, price, ",".join(emails)),
+            (
+                user_id,
+                username,
+                full_name,
+                num_emails,
+                price,
+                ",".join(emails) if emails else "",
+                prompt or "",
+            ),
         )
         await db.commit()
         return cursor.lastrowid  # type: ignore[return-value]

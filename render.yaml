@@ -19,13 +19,13 @@ services:
         value: /data/subscriptions.db
       - key: PORT
         value: 10000
+      - key: PYTHON_VERSION
+        value: 3.11.9
       - key: RENDER_EXTERNAL_URL
         fromService:
           type: web
           name: videoai-telegram-bot
           property: host
-      - key: PYTHON_VERSION
-        value: 3.11.9
     disk:
       name: bot-data
       mountPath: /data

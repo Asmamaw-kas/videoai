@@ -1,13 +1,19 @@
 """
-Admin commands for managing orders.
+Admin commands for VideoAI bot.
 
-/pending                  — list all pending orders
-/verify <id> <link>       — verify an order and send the service link + instruction image
-/reject <id>              — reject an order and notify the user
-/orderinfo <id>           — show full details of any order
-/setinstruction           — reply with this command to a photo to set the instruction image
-/clearinstruction         — remove the saved instruction image
-/previewinstruction       — preview the currently saved instruction image
+Subscription (Mini App payment flow):
+  /pending              — list all pending payment orders
+  /webverify <id>       — approve a Mini App payment order → activates user subscription
+  /webreject <id>       — reject a Mini App payment order → notifies user
+  /orderinfo <id>       — full details of any order
+
+Instruction image (sent to user after verification):
+  /setinstruction       — reply to a photo with this command to save it
+  /clearinstruction     — remove saved instruction image
+  /previewinstruction   — preview current instruction image
+
+User management:
+  /userinfo <user_id>   — show user record + orders
 """
 
 import logging
@@ -20,23 +26,19 @@ import database as db
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Guard: only registered admins can use these commands
-# ---------------------------------------------------------------------------
+# ── Guard ─────────────────────────────────────────────────────────────────────
 
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id not in config.ADMIN_IDS:
-            await update.message.reply_text("⛔ You are not authorised to use this command.")
+            await update.message.reply_text("⛔ You are not authorised.")
             return
         return await func(update, context)
     wrapper.__name__ = func.__name__
     return wrapper
 
 
-# ---------------------------------------------------------------------------
-# /pending
-# ---------------------------------------------------------------------------
+# ── /pending ──────────────────────────────────────────────────────────────────
 
 @admin_only
 async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -50,20 +52,14 @@ async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         lines.append(
             f"🔹 *Order #{o['id']}*\n"
             f"   👤 @{o['username'] or 'N/A'} (ID: `{o['user_id']}`)\n"
-            f"   📧 {o['num_emails']} email(s): {o['emails']}\n"
-            f"   💰 {o['price']} ETB via {o['payment_method'] or 'not set'}\n"
+            f"   💰 {o['price']} ETB via {o['payment_method'] or 'N/A'}\n"
             f"   🕐 {o['created_at']}\n"
+            f"   👉 `/webverify {o['id']}` or `/webreject {o['id']}`\n"
         )
-
-    await update.message.reply_text(
-        "\n".join(lines),
-        parse_mode="Markdown",
-    )
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
-# ---------------------------------------------------------------------------
-# /orderinfo <id>
-# ---------------------------------------------------------------------------
+# ── /orderinfo <id> ───────────────────────────────────────────────────────────
 
 @admin_only
 async def cmd_orderinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -71,31 +67,27 @@ async def cmd_orderinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text("Usage: /orderinfo <order_id>")
         return
 
-    order_id = int(context.args[0])
-    order = await db.get_order(order_id)
+    order = await db.get_order(int(context.args[0]))
     if not order:
-        await update.message.reply_text(f"❌ Order #{order_id} not found.")
+        await update.message.reply_text("❌ Order not found.")
         return
 
-    status_emoji = {"pending": "⏳", "verified": "✅", "rejected": "❌"}.get(
-        order["status"], "❓"
-    )
+    emoji = {"pending": "⏳", "verified": "✅", "rejected": "❌"}.get(order["status"], "❓")
     text = (
-        f"{status_emoji} *Order #{order['id']}*\n\n"
-        f"👤 User: @{order['username'] or 'N/A'} (ID: `{order['user_id']}`)\n"
+        f"{emoji} *Order #{order['id']}*\n\n"
+        f"👤 @{order['username'] or 'N/A'} (ID: `{order['user_id']}`)\n"
         f"📛 Name: {order['full_name']}\n"
-        f"📧 Emails ({order['num_emails']}):\n"
-        + "\n".join(f"   • {e}" for e in order["emails"].split(","))
-        + f"\n💰 Price: {order['price']} ETB\n"
+        f"💰 Price: {order['price']} ETB\n"
         f"💳 Method: {order['payment_method'] or 'N/A'}\n"
         f"📌 Status: {order['status'].upper()}\n"
         f"🕐 Created: {order['created_at']}\n"
     )
-    if order["service_link"]:
+    if order.get("prompt"):
+        text += f"📝 Prompt: `{order['prompt']}`\n"
+    if order.get("service_link"):
         text += f"🔗 Link: {order['service_link']}\n"
 
-    # Send screenshot if available
-    if order["screenshot_file_id"]:
+    if order.get("screenshot_file_id"):
         await update.message.reply_photo(
             photo=order["screenshot_file_id"],
             caption=text,
@@ -105,23 +97,20 @@ async def cmd_orderinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await update.message.reply_text(text, parse_mode="Markdown")
 
 
-# ---------------------------------------------------------------------------
-# /verify <id> <service_link>
-# ---------------------------------------------------------------------------
+# ── /webverify <id> ───────────────────────────────────────────────────────────
 
 @admin_only
-async def cmd_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if len(context.args) < 2:
+async def cmd_webverify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
         await update.message.reply_text(
-            "Usage: /verify <order_id> <service_link>\n"
-            "Example: /verify 5 https://myservice.com/access/abc123"
+            "Usage: /webverify <order_id>\n"
+            "This activates the user's subscription and notifies them."
         )
         return
 
     order_id = int(context.args[0])
-    service_link = context.args[1]
+    order    = await db.get_order(order_id)
 
-    order = await db.get_order(order_id)
     if not order:
         await update.message.reply_text(f"❌ Order #{order_id} not found.")
         return
@@ -133,132 +122,62 @@ async def cmd_verify(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
-    await db.verify_order(order_id, service_link)
+    # Mark order verified (no service link needed for Mini App — access is by subscription)
+    await db.verify_order(order_id, service_link="mini_app_access")
 
-    # ማረጋገጫ መልዕክት ለተጠቃሚ
-    email_list = "\n".join(f"  • {e}" for e in order["emails"].split(","))
-    user_message = (
-        "🎉 *ክፍያዎ ተረጋግጧል!*\n\n"
-        f"አገልግሎቱ ለሚከተሉት ኢሜይሎች ተከፍቷል፦\n{email_list}\n\n"
-        f"🔗 *የአገልግሎት ሊንክዎ፦*\n{service_link}\n\n"
-        "ስለተመዘገቡ እናመሰግናለን! ጥያቄ ካለዎት ድጋፋችንን ያግኙ።"
-    )
+    # Activate user subscription
+    await db.set_user_sub_status(order["user_id"], "active")
 
-    # የመመሪያ ፎቶ ካለ አሳካ
+    # Check for instruction image
     instruction_file_id = await db.get_setting("instruction_image_file_id")
 
+    # Notify the user
     try:
-        # 1. ማረጋገጫ ጽሑፍ + ሊንክ ላክ
         await context.bot.send_message(
             chat_id=order["user_id"],
-            text=user_message,
+            text=(
+                "🎉 *ክፍያዎ ተረጋግጧል!*\n\n"
+                "✅ ምዝገባዎ አሁን ንቁ ነው።\n\n"
+                "🎬 VideoAI ለመጀመር /app ይጻፉ ወይም /start ይጻፉ።\n\n"
+                "ስለተመዘገቡ እናመሰግናለን! 🙏"
+            ),
             parse_mode="Markdown",
         )
 
-        # 2. የመመሪያ ፎቶ ካለ ወዲያው ላክ
         if instruction_file_id:
             await context.bot.send_photo(
                 chat_id=order["user_id"],
                 photo=instruction_file_id,
                 caption=(
                     "📖 *እንዴት መጀመር እንደሚቻል*\n\n"
-                    "አገልግሎቱን ለመጠቀም በምስሉ ውስጥ ያሉትን ደረጃዎች ይከተሉ። "
-                    "ጥያቄ ካለዎት ድጋፋችንን ያነጋግሩ።"
+                    "በምስሉ ውስጥ ያሉትን ደረጃዎች ይከተሉ።"
                 ),
                 parse_mode="Markdown",
             )
 
-        sent_image_note = " + instruction image" if instruction_file_id else " (no instruction image set)"
         await update.message.reply_text(
-            f"✅ Order #{order_id} verified — link{sent_image_note} sent to the user."
+            f"✅ Order #{order_id} verified — user subscription activated."
+            + (" Instruction image sent." if instruction_file_id else "")
         )
 
     except Exception as exc:
         logger.error("Failed to message user %s: %s", order["user_id"], exc)
         await update.message.reply_text(
-            f"✅ Order #{order_id} marked as verified, but I couldn't message the user "
-            f"(they may have blocked the bot).\nLink saved: {service_link}"
+            f"✅ Order #{order_id} verified in DB, but couldn't reach the user (may have blocked bot)."
         )
 
 
-# ---------------------------------------------------------------------------
-# /setinstruction  — reply to a photo, or send this command with a photo attached
-# ---------------------------------------------------------------------------
+# ── /webreject <id> ───────────────────────────────────────────────────────────
 
 @admin_only
-async def cmd_setinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    photo = None
-
-    # Case 1: admin sent the command while attaching a photo in the same message
-    if update.message.photo:
-        photo = update.message.photo[-1]
-
-    # Case 2: admin replied to a photo message with /setinstruction
-    elif update.message.reply_to_message and update.message.reply_to_message.photo:
-        photo = update.message.reply_to_message.photo[-1]
-
-    if not photo:
-        await update.message.reply_text(
-            "⚠️ Please send a photo with the caption /setinstruction, "
-            "or reply to an existing photo with /setinstruction."
-        )
-        return
-
-    file_id = photo.file_id
-    await db.set_setting("instruction_image_file_id", file_id)
-
-    await update.message.reply_text(
-        "✅ Instruction image saved!\n\n"
-        "It will be automatically sent to users after payment verification.\n"
-        "Use /previewinstruction to see it, or /clearinstruction to remove it."
-    )
-
-
-# ---------------------------------------------------------------------------
-# /clearinstruction
-# ---------------------------------------------------------------------------
-
-@admin_only
-async def cmd_clearinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    existing = await db.get_setting("instruction_image_file_id")
-    if not existing:
-        await update.message.reply_text("ℹ️ No instruction image is currently set.")
-        return
-    await db.set_setting("instruction_image_file_id", "")
-    await update.message.reply_text("🗑 Instruction image cleared. Users will no longer receive it.")
-
-
-# ---------------------------------------------------------------------------
-# /previewinstruction
-# ---------------------------------------------------------------------------
-
-@admin_only
-async def cmd_previewinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    file_id = await db.get_setting("instruction_image_file_id")
-    if not file_id:
-        await update.message.reply_text(
-            "ℹ️ No instruction image is set yet.\n"
-            "Send a photo with the caption /setinstruction to add one."
-        )
-        return
-    await update.message.reply_photo(
-        photo=file_id,
-        caption="📖 This is the current instruction image sent to users after verification.",
-    )
-
-
-# ---------------------------------------------------------------------------
-# /reject <id>
-# ---------------------------------------------------------------------------
-
-@admin_only
-async def cmd_reject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_webreject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("Usage: /reject <order_id>")
+        await update.message.reply_text("Usage: /webreject <order_id>")
         return
 
     order_id = int(context.args[0])
-    order = await db.get_order(order_id)
+    order    = await db.get_order(order_id)
+
     if not order:
         await update.message.reply_text(f"❌ Order #{order_id} not found.")
         return
@@ -271,15 +190,15 @@ async def cmd_reject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     await db.reject_order(order_id)
+    await db.set_user_sub_status(order["user_id"], "none")
 
-    # ተጠቃሚውን አሳውቅ (rejection)
     try:
         await context.bot.send_message(
             chat_id=order["user_id"],
             text=(
                 "❌ *ክፍያዎ ሊረጋገጥ አልቻለም።*\n\n"
                 f"ትዕዛዝ #{order_id} ተቀባይነት አላገኘም።\n\n"
-                "ይህ ስህተት ነው ብለው ካሰቡ፣ የትዕዛዝ ቁጥርዎን ይዘው ድጋፋችንን ያግኙ። "
+                "ችግር ካለ ድጋፋችንን ያነጋግሩ። "
                 "እንደገና ለመሞከር /start ይጻፉ።"
             ),
             parse_mode="Markdown",
@@ -290,15 +209,92 @@ async def cmd_reject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(f"🗑 Order #{order_id} rejected and user notified.")
 
 
-# ---------------------------------------------------------------------------
-# Registration helper (called from bot.py)
-# ---------------------------------------------------------------------------
+# ── /userinfo <user_id> ───────────────────────────────────────────────────────
+
+@admin_only
+async def cmd_userinfo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /userinfo <telegram_user_id>")
+        return
+
+    user_id = int(context.args[0])
+    user    = await db.get_user(user_id)
+
+    if not user:
+        await update.message.reply_text(f"❌ User {user_id} not found.")
+        return
+
+    orders = await db.get_user_orders(user_id)
+    sub_label = {
+        "none":    "❌ No subscription",
+        "pending": "⏳ Payment pending",
+        "active":  "✅ Active",
+    }.get(user["sub_status"], user["sub_status"])
+
+    text = (
+        f"👤 *User Info*\n\n"
+        f"ID: `{user['user_id']}`\n"
+        f"Username: @{user['username'] or 'N/A'}\n"
+        f"Name: {user['full_name']}\n"
+        f"Free try used: {'Yes' if user['free_used'] else 'No'}\n"
+        f"Subscription: {sub_label}\n"
+        f"Orders: {len(orders)}\n"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+# ── Instruction image commands ────────────────────────────────────────────────
+
+@admin_only
+async def cmd_setinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    photo = None
+    if update.message.photo:
+        photo = update.message.photo[-1]
+    elif update.message.reply_to_message and update.message.reply_to_message.photo:
+        photo = update.message.reply_to_message.photo[-1]
+
+    if not photo:
+        await update.message.reply_text(
+            "⚠️ Send a photo with caption /setinstruction, or reply to a photo."
+        )
+        return
+
+    await db.set_setting("instruction_image_file_id", photo.file_id)
+    await update.message.reply_text(
+        "✅ Instruction image saved! Sent to users after payment verification."
+    )
+
+
+@admin_only
+async def cmd_clearinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    existing = await db.get_setting("instruction_image_file_id")
+    if not existing:
+        await update.message.reply_text("ℹ️ No instruction image is set.")
+        return
+    await db.set_setting("instruction_image_file_id", "")
+    await update.message.reply_text("🗑 Instruction image cleared.")
+
+
+@admin_only
+async def cmd_previewinstruction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    file_id = await db.get_setting("instruction_image_file_id")
+    if not file_id:
+        await update.message.reply_text("ℹ️ No instruction image set yet.")
+        return
+    await update.message.reply_photo(
+        photo=file_id,
+        caption="📖 Current instruction image sent to users after verification.",
+    )
+
+
+# ── Registration ──────────────────────────────────────────────────────────────
 
 def register_admin_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("pending",            cmd_pending))
     app.add_handler(CommandHandler("orderinfo",          cmd_orderinfo))
-    app.add_handler(CommandHandler("verify",             cmd_verify))
-    app.add_handler(CommandHandler("reject",             cmd_reject))
+    app.add_handler(CommandHandler("webverify",          cmd_webverify))
+    app.add_handler(CommandHandler("webreject",          cmd_webreject))
+    app.add_handler(CommandHandler("userinfo",           cmd_userinfo))
     app.add_handler(CommandHandler("setinstruction",     cmd_setinstruction))
     app.add_handler(CommandHandler("clearinstruction",   cmd_clearinstruction))
     app.add_handler(CommandHandler("previewinstruction", cmd_previewinstruction))

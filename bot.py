@@ -1,35 +1,42 @@
 """
-Main bot — ሙሉ በሙሉ በአማርኛ ቋንቋ።
+VideoAI — Telegram Bot + Mini App backend.
 
-ፍሰት፦
-  Welcome screen (Start button)
-    → step 1: የኢሜይል ብዛት ምረጥ
-    → step 2: ኢሜይሎችን አስገባ
-    → step 3: ማጠቃለያ / ማረጋገጫ
-    → step 4: የክፍያ ዘዴ ምረጥ
-    → step 5: ስክሪንሾት ላክ
-    → ማረጋገጫ ጠብቅ
+Telegram bot handles:
+  /start  — welcome message with button to open the Mini App
+  /app    — direct link to open the Mini App
+  Admin commands delegated to admin.py
+
+Flask serves:
+  GET  /                   — Mini App HTML
+  GET  /static/*           — CSS / JS
+  GET  /api/status         — user subscription status
+  GET  /api/payment-info   — payment account details
+  POST /api/generate       — handle free / paid generation request
+  POST /api/payment        — receive screenshot + create order, notify admin
+  GET  /health             — Render health check
 """
 
 import asyncio
+import io
+import json
 import logging
 import os
-import re
 import threading
-from flask import Flask
+import time
+import urllib.request
+
+from flask import Flask, jsonify, render_template, request
 from telegram import (
-    Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    ReplyKeyboardRemove,
+    Update,
+    WebAppInfo,
 )
 from telegram.ext import (
     Application,
     CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    ConversationHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
@@ -44,703 +51,404 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Conversation states
+# Shared PTB application instance (set in main(), used by Flask routes)
 # ---------------------------------------------------------------------------
-(
-    STATE_WELCOME,
-    STATE_CHOOSE_EMAIL_COUNT,
-    STATE_ENTER_EMAILS,
-    STATE_CONFIRM,
-    STATE_CHOOSE_PAYMENT,
-    STATE_SEND_SCREENSHOT,
-) = range(6)
-
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ptb_app: Application | None = None
 
 # ---------------------------------------------------------------------------
-# Shared keyboards
+# Flask app
 # ---------------------------------------------------------------------------
+flask_app = Flask(__name__, template_folder="templates", static_folder="static")
 
-def welcome_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 ምዝገባ ጀምር", callback_data="welcome:start")]
-    ])
 
-
-def email_count_keyboard() -> InlineKeyboardMarkup:
-    """1 … MAX_EMAILS inline buttons, 2 per row."""
-    buttons: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
-    for n in range(1, config.MAX_EMAILS + 1):
-        price = config.calculate_price(n)
-        row.append(InlineKeyboardButton(
-            f"{n} ኢሜይል – {price} ብር",
-            callback_data=f"emails:{n}",
-        ))
-        if len(row) == 2:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    buttons.append([InlineKeyboardButton("❌ ሰርዝ", callback_data="nav:cancel")])
-    return InlineKeyboardMarkup(buttons)
-
-
-def payment_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🏦 CBE ባንክ",  callback_data="pay:CBE"),
-            InlineKeyboardButton("📱 Telebirr", callback_data="pay:Telebirr"),
-        ],
-        [InlineKeyboardButton("◀️ ተመለስ", callback_data="pay:back_to_confirm")],
-    ])
-
-
-def confirm_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ ክፍያ ወደ መምረጥ", callback_data="confirm:proceed")],
-        [InlineKeyboardButton("✏️ ኢሜይሎችን edit",        callback_data="confirm:edit")],
-        [InlineKeyboardButton("❌ ሰርዝ",                 callback_data="nav:cancel")],
-    ])
-
-
-def cancel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("❌ ሰርዝ", callback_data="nav:cancel")]
-    ])
-
-
-# ---------------------------------------------------------------------------
-# Step text helpers
-# ---------------------------------------------------------------------------
-
-def step_header(current: int, total: int = 5) -> str:
-    filled   = "●" * current
-    unfilled = "○" * (total - current)
-    return f"step {current}/{total}  {filled}{unfilled}\n"
-
-
-# ===========================================================================
-# WELCOME SCREEN
-# ===========================================================================
-
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-
-    # Works for both /start command and "restart" callback
-    text = (
-        "╔══════════════════════╗\n"
-        "       🌟 እንኳን ደህና መጡ! 🌟\n"
-        "╚══════════════════════╝\n\n"
-        "🎯 *videoai* አገልግሎት ምዝገባ ቦት\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "📧 *የዋጋ ዝርዝር*\n"
-        f"  • 1 ኢሜይል    →  *{config.BASE_PRICE} ብር*\n"
-        f"  • 2 ኢሜይሎች  →  *{config.calculate_price(2)} ብር*\n"
-        f"  • 3 ኢሜይሎች  →  *{config.calculate_price(3)} ብር*\n"
-        f"  _(ተጨማሪ ኢሜይል +{config.PRICE_PER_EXTRA_EMAIL} ብር)_\n\n"
-        "💳 *የክፍያ ዘዴዎች*\n"
-        "  • 🏦 CBE ባንክ\n"
-        "  • 📱 Telebirr\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "👇 ለመጀመር ከታች ያለውን ቁልፍ ይጫኑ"
-    )
-
-    if update.message:
-        await update.message.reply_text(
-            text,
-            parse_mode="Markdown",
-            reply_markup=welcome_keyboard(),
-        )
-    else:
-        query = update.callback_query
-        await query.answer()
-        await query.edit_message_text(
-            text,
-            parse_mode="Markdown",
-            reply_markup=welcome_keyboard(),
-        )
-    return STATE_WELCOME
-
-
-async def cb_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data.split(":")[1]
-
-    if action == "status":
-        return await _show_status(update, context, via_query=True)
-
-    # action == "start"
-    await query.edit_message_text(
-        f"{step_header(1)}\n"
-        "📧 *ስንት ኢሜይል ማስመዝገብ ይፈልጋሉ?*\n\n"
-        "ከዚህ በታች ካለው ዝርዝር ይምረጡ፦\n"
-        "_(ቁጥሩ ሲጨምር ዋጋውም ይጨምራል)_",
-        parse_mode="Markdown",
-        reply_markup=email_count_keyboard(),
-    )
-    return STATE_CHOOSE_EMAIL_COUNT
-
-
-# ===========================================================================
-# STEP 1 — የኢሜይል ብዛት ምረጥ
-# ===========================================================================
-
-async def cb_choose_email_count(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> int:
-    query = update.callback_query
-    await query.answer()
-
-    num   = int(query.data.split(":")[1])
-    price = config.calculate_price(num)
-
-    context.user_data["num_emails"]       = num
-    context.user_data["price"]            = price
-    context.user_data["emails_collected"] = []
-
-    await query.edit_message_text(
-        f"{step_header(2)}\n"
-        f"✅ *{num} ኢሜይል* ለ *{price} ብር* መርጠዋል።\n\n"
-        f"📧 *1ኛ ኢሜይል አድራሻዎን ያስገቡ*\n"
-        "_(ምሳሌ፦ abebe@gmail.com)_",
-        parse_mode="Markdown",
-        reply_markup=cancel_keyboard(),
-    )
-    return STATE_ENTER_EMAILS
-
-
-# ===========================================================================
-# STEP 2 — ኢሜይሎችን አንድ በአንድ ሰብስብ
-# ===========================================================================
-
-async def msg_enter_email(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> int:
-    text   = update.message.text.strip().lower()
-    emails: list = context.user_data["emails_collected"]
-    total: int   = context.user_data["num_emails"]
-
-    # Validation
-    if not EMAIL_RE.match(text):
-        await update.message.reply_text(
-            "⚠️ *ትክክለኛ ኢሜይል አድራሻ አይደለም!*\n\n"
-            "እባክዎ እንደዚህ ያለ email ይጠቀሙ፦\n"
-            "`example@gmail.com`\n\n"
-            "እንደገና ያስገቡ፦",
-            parse_mode="Markdown",
-        )
-        return STATE_ENTER_EMAILS
-
-    if text in emails:
-        await update.message.reply_text(
-            "⚠️ *ይህ ኢሜይል አድራሻ አስቀድሞ ተመዝግቧል!*\n\n"
-            "እባክዎ ሌላ ኢሜይል አድራሻ ያስገቡ፦",
-            parse_mode="Markdown",
-        )
-        return STATE_ENTER_EMAILS
-
-    emails.append(text)
-
-    if len(emails) < total:
-        remaining = total - len(emails)
-        await update.message.reply_text(
-            f"{step_header(2)}\n"
-            f"✅ ተቀምጧል፦ `{text}`\n\n"
-            f"📧 *{len(emails) + 1}ኛ ኢሜይል አድራሻ ያስገቡ*\n"
-            f"_(የቀሩ፦ {remaining} ኢሜይሎች)_",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
-        )
-        return STATE_ENTER_EMAILS
-
-    # ሁሉም ተሰብስበዋል → ማጠቃለያ
-    return await _show_confirm(update, context)
-
-
-# ===========================================================================
-# STEP 3 — ማጠቃለያ / ማረጋገጫ
-# ===========================================================================
-
-async def _show_confirm(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> int:
-    emails: list = context.user_data["emails_collected"]
-    num:    int  = context.user_data["num_emails"]
-    price:  int  = context.user_data["price"]
-
-    email_lines = "\n".join(f"    {i+1}. `{e}`" for i, e in enumerate(emails))
-    summary = (
-        f"{step_header(3)}\n"
-        "📋 *የትዕዛዝ ማጠቃለያ*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📧 ኢሜይሎች ({num}):\n{email_lines}\n\n"
-        f"💰 ጠቅላላ መጠን፦  *{price} ብር*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "ትዕዛዙ ትክክል ነው? ለመቀጠል ✅ ይጫኑ፣\n"
-        "edit ✏️ ይጫኑ።"
-    )
-
-    if update.message:
-        await update.message.reply_text(
-            summary,
-            parse_mode="Markdown",
-            reply_markup=confirm_keyboard(),
-        )
-    else:
-        query = update.callback_query
-        await query.answer()
-        await query.edit_message_text(
-            summary,
-            parse_mode="Markdown",
-            reply_markup=confirm_keyboard(),
-        )
-    return STATE_CONFIRM
-
-
-async def cb_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data.split(":")[1]
-
-    if action == "edit":
-        # ኢሜይሎችን ጨርሶ አጥፋ ወደ ኢሜይል ምርጫ ተመለስ
-        num   = context.user_data["num_emails"]
-        price = context.user_data["price"]
-        context.user_data["emails_collected"] = []
-        await query.edit_message_text(
-            f"{step_header(2)}\n"
-            f"✏️ ኢሜይሎቹ ተሰርዘዋል። እንደገና ያስገቡ።\n\n"
-            f"📧 *1ኛ ኢሜይል አድራሻዎን ያስገቡ* ({num} ቁጥር ለ {price} ብር)\n"
-            "_(ምሳሌ፦ abebe@gmail.com)_",
-            parse_mode="Markdown",
-            reply_markup=cancel_keyboard(),
-        )
-        return STATE_ENTER_EMAILS
-
-    # action == "proceed"
-    await query.edit_message_text(
-        f"{step_header(4)}\n"
-        "💳 *የክፍያ ዘዴ ይምረጡ*\n\n"
-        "  🏦 *CBE ባንክ* — የባንክ ቁጥር \n"
-        "  📱 *Telebirr* — ስልክ ቁጥር \n\n"
-        "👇 ከታች ያለውን ይምረጡ፦",
-        parse_mode="Markdown",
-        reply_markup=payment_keyboard(),
-    )
-    return STATE_CHOOSE_PAYMENT
-
-
-# ===========================================================================
-# STEP 4 — የክፍያ ዘዴ ምረጥ
-# ===========================================================================
-
-async def cb_choose_payment(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data.split(":")[1]
-
-    if action == "back_to_confirm":
-        return await _show_confirm(update, context)
-
-    method = action   # 'CBE' or 'Telebirr'
-    context.user_data["payment_method"] = method
-
-    if method == "CBE":
-        details = (
-            "🏦 *CBE ባንክ ዝውውር*\n\n"
-            f"  🔢 የባንክ ቁጥር፦  `{config.CBE_ACCOUNT}`\n"
-            f"  👤 የባለቤት ስም፦  {config.ACCOUNT_NAME}\n"
-        )
-    else:
-        details = (
-            "📱 *Telebirr ዝውውር*\n\n"
-            f"  📞 ስልክ ቁጥር፦  `{config.TELEBIRR_ACCOUNT}`\n"
-            f"  👤 የባለቤት ስም፦  {config.ACCOUNT_NAME}\n"
-        )
-
-    # Only create the order once — if the user goes back and re-selects
-    # a payment method, reuse the existing order_id.
-    if not context.user_data.get("order_id"):
-        user = query.from_user
-        order_id = await db.create_order(
-            user_id=user.id,
-            username=user.username,
-            full_name=user.full_name,
-            num_emails=context.user_data["num_emails"],
-            price=context.user_data["price"],
-            emails=context.user_data["emails_collected"],
-        )
-        context.user_data["order_id"] = order_id
-
-    await query.edit_message_text(
-        f"{step_header(5)}\n"
-        f"{details}\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 የሚከፍሉት መጠን፦  *{context.user_data['price']} ብር*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "✅ ገንዘቡን ከላኩ በኋላ *የክፍያ ስክሪንሾቱን ፎቶ ይላኩ።*\n\n"
-        "_(ፎቶ ብቻ ተቀባይ ነው — screenshot ወይም ደረሰኝ ፎቶ)_",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("❌ ሰርዝ", callback_data="nav:cancel")]
-        ]),
-    )
-    return STATE_SEND_SCREENSHOT
-
-
-# ===========================================================================
-# STEP 5 — ስክሪንሾት ተቀበል
-# ===========================================================================
-
-async def msg_receive_screenshot(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> int:
-    photo = update.message.photo
-    if not photo:
-        await update.message.reply_text(
-            "⚠️ *ፎቶ ብቻ ይላኩ!*\n\n"
-            "እባክዎ የክፍያ ደረሰኝ *ፎቶ (ስክሪንሾት)* ይላኩ።\n"
-            "ጽሑፍ ወይም ፋይል አይቀበልም።",
-            parse_mode="Markdown",
-        )
-        return STATE_SEND_SCREENSHOT
-
-    # Guard: if session data is missing, ask user to restart
-    order_id = context.user_data.get("order_id")
-    method   = context.user_data.get("payment_method")
-
-    if not order_id or not method:
-        logger.error(
-            "Screenshot received but order_id=%s payment_method=%s — user_data lost.",
-            order_id, method
-        )
-        await update.message.reply_text(
-            "⚠️ *የክፍያ መረጃ አልተገኘም።*\n\n"
-            "እባክዎ /start ብለው እንደገና ይጀምሩ።",
-            parse_mode="Markdown",
-        )
-        return ConversationHandler.END
-
-    file_id = photo[-1].file_id
-
-    try:
-        await db.update_payment(
-            order_id=order_id,
-            payment_method=method,
-            screenshot_file_id=file_id,
-        )
-    except Exception as exc:
-        logger.error("DB update_payment failed: %s", exc)
-        await update.message.reply_text(
-            "⚠️ ችግር ተፈጥሯል። እባክዎ /start ብለው እንደገና ይሞክሩ።",
-        )
-        return ConversationHandler.END
-
-    # Fetch order and notify all admins
-    order = await db.get_order(order_id)
-    admin_text = (
-        f"🔔 *አዲስ ክፍያ – ትዕዛዝ #{order_id}*\n\n"
-        f"👤 ተጠቃሚ: @{order['username'] or 'N/A'} (ID: `{order['user_id']}`)\n"
-        f"📧 ኢሜይሎች ({order['num_emails']}):\n"
-        + "\n".join(f"  • {e}" for e in order["emails"].split(","))
-        + f"\n💰 መጠን: {order['price']} ብር via {method}\n\n"
-        "ትዕዛዙን ለማስተዳደር:\n"
-        f"`/verify {order_id} <service_link>`\n"
-        f"`/reject {order_id}`"
-    )
-
-    admin_notified = False
-    for admin_id in config.ADMIN_IDS:
-        try:
-            await context.bot.send_photo(
-                chat_id=admin_id,
-                photo=file_id,
-                caption=admin_text,
-                parse_mode="Markdown",
-            )
-            admin_notified = True
-            logger.info("Admin %s notified for order #%s", admin_id, order_id)
-        except Exception as exc:
-            logger.error("Could not notify admin %s: %s", admin_id, exc)
-
-    if not admin_notified:
-        logger.error("No admin was notified for order #%s — ADMIN_IDS=%s", order_id, config.ADMIN_IDS)
-
-    # Confirm to user
-    await update.message.reply_text(
-        "🎉 *ስክሪንሾት ተቀብለናል!*\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📌 የትዕዛዝ ቁጥርዎ፦  *#{order_id}*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "⏳ ቡድናችን ክፍያዎን ካረጋገጠ በኋላ\n"
-        "   የአገልግሎት ሊንኩን ይልኩልዎታል።\n\n"
-        "telegram ላይ በትግስት ይጠብቁን! 🙏",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📋 የትዕዛዝ ሁኔታ ፈትሽ", callback_data="status:check")],
-            [InlineKeyboardButton("🏠 ወደ መነሻ ተመለስ",    callback_data="nav:home")],
-        ]),
-    )
-    return ConversationHandler.END
-
-
-# ===========================================================================
-# Navigation callbacks (cancel / home / status)
-# ===========================================================================
-
-async def cb_nav(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
-    action = query.data.split(":")[1]
-
-    if action == "cancel":
-        context.user_data.clear()
-        await query.edit_message_text(
-            "❌ *ትዕዛዙ ተሰርዟል።*\n\n"
-            "እንደገና ለመጀመር /start ይጻፉ ወይም ከታች ያለውን ይጫኑ።",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🏠 ወደ መነሻ ተመለስ", callback_data="nav:home")]
-            ]),
-        )
-        return ConversationHandler.END
-
-    if action == "home":
-        return await cmd_start(update, context)
-
-    return ConversationHandler.END
-
-
-async def cb_status_check(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    """Inline button version of /mystatus."""
-    query = update.callback_query
-    await query.answer()
-    await _show_status(update, context, via_query=True)
-
-
-# ===========================================================================
-# /mystatus — ሁኔታ ማሳያ (shared helper)
-# ===========================================================================
-
-async def _show_status(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    via_query: bool = False,
-) -> int:
-    user_id = update.effective_user.id
-    orders  = await db.get_user_orders(user_id)
-
-    if not orders:
-        text = (
-            "📭 *እስካሁን ምንም ትዕዛዝ የለዎትም።*\n\n"
-            "ለመጀመር ምዝገባ ቁልፍ ይጫኑ።"
-        )
-    else:
-        lines = ["📋 *የትዕዛዞች ሁኔታ*\n━━━━━━━━━━━━━━━━━━━━━━\n"]
-        for o in orders:
-            emoji = {"pending": "⏳", "verified": "✅", "rejected": "❌"}.get(o["status"], "❓")
-            label = {
-                "pending":  "በመጠባበቅ ላይ",
-                "verified": "ተረጋግጧል ✅",
-                "rejected": "ተቀባይነት አላገኘም ❌",
-            }.get(o["status"], o["status"])
-
-            lines.append(
-                f"{emoji} *ትዕዛዝ #{o['id']}*\n"
-                f"   📧 {o['num_emails']} ኢሜይል  •  💰 {o['price']} ብር\n"
-                f"   📌 {label}\n"
-                f"   🕐 {o['created_at'][:16]}\n"
-            )
-            if o["status"] == "verified" and o["service_link"]:
-                lines.append(f"   🔗 {o['service_link']}\n")
-        text = "\n".join(lines)
-
-    back_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🏠 ወደ መነሻ ተመለስ", callback_data="nav:home")]
-    ])
-
-    if via_query:
-        query = update.callback_query
-        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=back_btn)
-    else:
-        await update.message.reply_text(text, parse_mode="Markdown", reply_markup=back_btn)
-
-    return ConversationHandler.END
-
-
-async def cmd_mystatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _show_status(update, context, via_query=False)
-
-
-# ===========================================================================
-# /cancel command (typed)
-# ===========================================================================
-
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.clear()
-    await update.message.reply_text(
-        "❌ *ትዕዛዙ ተሰርዟል።*\n\nእንደገና ለመጀመር /start ይጻፉ።",
-        parse_mode="Markdown",
-        reply_markup=ReplyKeyboardRemove(),
-    )
-    return ConversationHandler.END
-
-
-# ===========================================================================
-# Fallback — ከሂደቱ ውጭ ለሆኑ መልዕክቶች
-# ===========================================================================
-
-async def fallback_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "🤔 ይህን ትዕዛዝ አልተረዳሁም።\n\n"
-        "ምዝገባ ለመጀመር /start\n"
-        "ሁኔታ ለማየት /mystatus\n"
-        "ለመሰረዝ /cancel",
-    )
-
-
-# ===========================================================================
-# Tiny Flask web server — keeps Render free web service alive
-# ===========================================================================
-
-flask_app = Flask(__name__)
+# ══════════════════════════════════════════════════════════════════════════════
+# Flask routes — Mini App pages
+# ══════════════════════════════════════════════════════════════════════════════
 
 @flask_app.route("/")
-def health():
-    return "✅ VideoAI Bot is running!", 200
+def index():
+    """Serve the Mini App HTML."""
+    return render_template("index.html")
+
 
 @flask_app.route("/health")
-def healthcheck():
-    return {"status": "ok", "service": "videoai-telegram-bot"}, 200
+def health():
+    return jsonify({"status": "ok", "service": "videoai-telegram-bot"}), 200
+
+
+# ── API: user status ──────────────────────────────────────────────────────────
+
+@flask_app.route("/api/status")
+def api_status():
+    user_id = request.args.get("user_id", type=int)
+    if not user_id:
+        return jsonify({"status": "free"})
+
+    status = asyncio.run_coroutine_threadsafe(
+        db.get_user_status(user_id), ptb_app.bot._connection._loop  # type: ignore[union-attr]
+    ).result(timeout=5)
+
+    return jsonify({"status": status})
+
+
+# ── API: payment account info ─────────────────────────────────────────────────
+
+@flask_app.route("/api/payment-info")
+def api_payment_info():
+    return jsonify({
+        "cbe_account":       config.CBE_ACCOUNT,
+        "telebirr_account":  config.TELEBIRR_ACCOUNT,
+        "account_name":      config.ACCOUNT_NAME,
+        "price":             config.BASE_PRICE,
+    })
+
+
+# ── API: generate ─────────────────────────────────────────────────────────────
+
+@flask_app.route("/api/generate", methods=["POST"])
+def api_generate():
+    data      = request.get_json(force=True)
+    user_id   = data.get("user_id")
+    username  = data.get("username") or None
+    full_name = data.get("full_name") or "Unknown"
+    prompt    = (data.get("prompt") or "").strip()
+    is_free   = bool(data.get("is_free", False))
+
+    if not user_id or not prompt:
+        return jsonify({"status": "error", "message": "user_id and prompt required"}), 400
+
+    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
+
+    # Ensure user record exists
+    asyncio.run_coroutine_threadsafe(
+        db.get_or_create_user(user_id, username, full_name), loop
+    ).result(timeout=5)
+
+    status = asyncio.run_coroutine_threadsafe(
+        db.get_user_status(user_id), loop
+    ).result(timeout=5)
+
+    # Enforce: if free try already used and not paid → payment required
+    if status not in ("free", "paid"):
+        return jsonify({"status": "payment_required"})
+
+    if is_free and status == "free":
+        # Consume the free try
+        asyncio.run_coroutine_threadsafe(
+            db.mark_free_used(user_id), loop
+        ).result(timeout=5)
+
+        # Notify user via bot that free try was used
+        msg = (
+            f"🎬 *ቪዲዮ ትዕዛዝ ደርሷል!*\n\n"
+            f"📝 Prompt: `{prompt}`\n\n"
+            "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።\n\n"
+            "_(ይህ የነፃ ሙከራ ትዕዛዝ ነው)_"
+        )
+        asyncio.run_coroutine_threadsafe(
+            ptb_app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=user_id, text=msg, parse_mode="Markdown"
+            ),
+            loop,
+        ).result(timeout=10)
+
+        # Notify admins about the free-try generation request
+        admin_msg = (
+            f"🆓 *ነፃ ሙከራ ትዕዛዝ*\n\n"
+            f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
+            f"📝 Prompt: `{prompt}`"
+        )
+        for admin_id in config.ADMIN_IDS:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    ptb_app.bot.send_message(  # type: ignore[union-attr]
+                        chat_id=admin_id, text=admin_msg, parse_mode="Markdown"
+                    ),
+                    loop,
+                ).result(timeout=10)
+            except Exception as e:
+                logger.warning("Could not notify admin %s: %s", admin_id, e)
+
+        return jsonify({
+            "status": "ok",
+            "message": "ቪዲዮ ትዕዛዝ ደርሷል! ሲጠናቀቅ በ Telegram እናሳውቅዎታል።",
+        })
+
+    if status == "paid":
+        # Paid user generation request
+        msg = (
+            f"🎬 *አዲስ ቪዲዮ ትዕዛዝ!*\n\n"
+            f"📝 Prompt: `{prompt}`\n\n"
+            "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።"
+        )
+        asyncio.run_coroutine_threadsafe(
+            ptb_app.bot.send_message(  # type: ignore[union-attr]
+                chat_id=user_id, text=msg, parse_mode="Markdown"
+            ),
+            loop,
+        ).result(timeout=10)
+
+        admin_msg = (
+            f"🎬 *የተከፈለ ቪዲዮ ትዕዛዝ*\n\n"
+            f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
+            f"📝 Prompt: `{prompt}`"
+        )
+        for admin_id in config.ADMIN_IDS:
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    ptb_app.bot.send_message(  # type: ignore[union-attr]
+                        chat_id=admin_id, text=admin_msg, parse_mode="Markdown"
+                    ),
+                    loop,
+                ).result(timeout=10)
+            except Exception as e:
+                logger.warning("Could not notify admin %s: %s", admin_id, e)
+
+        return jsonify({
+            "status": "ok",
+            "message": "ቪዲዮ ትዕዛዝ ደርሷል! ሲጠናቀቅ በ Telegram እናሳውቅዎታል።",
+        })
+
+    return jsonify({"status": "payment_required"})
+
+
+# ── API: payment screenshot submission ───────────────────────────────────────
+
+@flask_app.route("/api/payment", methods=["POST"])
+def api_payment():
+    user_id   = request.form.get("user_id",   type=int)
+    username  = request.form.get("username")  or None
+    full_name = request.form.get("full_name") or "Unknown"
+    method    = request.form.get("method")    or "Unknown"
+    screenshot = request.files.get("screenshot")
+
+    if not user_id or not screenshot:
+        return jsonify({"status": "error", "message": "Missing fields"}), 400
+
+    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
+
+    # Ensure user record
+    asyncio.run_coroutine_threadsafe(
+        db.get_or_create_user(user_id, username, full_name), loop
+    ).result(timeout=5)
+
+    # Create order in DB
+    order_id = asyncio.run_coroutine_threadsafe(
+        db.create_order(
+            user_id=user_id,
+            username=username,
+            full_name=full_name,
+            price=config.BASE_PRICE,
+        ),
+        loop,
+    ).result(timeout=5)
+
+    # Mark user as pending
+    asyncio.run_coroutine_threadsafe(
+        db.set_user_sub_status(user_id, "pending"), loop
+    ).result(timeout=5)
+
+    # Read the screenshot bytes and forward to all admins via Telegram
+    img_bytes = screenshot.read()
+    img_name  = screenshot.filename or "screenshot.jpg"
+
+    admin_caption = (
+        f"🔔 *አዲስ ክፍያ – ትዕዛዝ #{order_id}*\n\n"
+        f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
+        f"📛 ስም: {full_name}\n"
+        f"💳 ዘዴ: {method}\n"
+        f"💰 መጠን: {config.BASE_PRICE} ብር\n\n"
+        f"ትዕዛዙን ለማስተዳደር:\n"
+        f"`/webverify {order_id}`\n"
+        f"`/webreject {order_id}`"
+    )
+
+    tg_file_id = None
+    for admin_id in config.ADMIN_IDS:
+        try:
+            sent = asyncio.run_coroutine_threadsafe(
+                ptb_app.bot.send_photo(  # type: ignore[union-attr]
+                    chat_id=admin_id,
+                    photo=io.BytesIO(img_bytes),
+                    caption=admin_caption,
+                    parse_mode="Markdown",
+                ),
+                loop,
+            ).result(timeout=15)
+            if tg_file_id is None:
+                tg_file_id = sent.photo[-1].file_id
+            logger.info("Admin %s notified for order #%s", admin_id, order_id)
+        except Exception as e:
+            logger.error("Could not notify admin %s: %s", admin_id, e)
+
+    # Store the Telegram file_id so admin can re-view it later
+    if tg_file_id:
+        asyncio.run_coroutine_threadsafe(
+            db.update_payment(order_id, method, tg_file_id), loop
+        ).result(timeout=5)
+
+    # Acknowledge the user via bot
+    asyncio.run_coroutine_threadsafe(
+        ptb_app.bot.send_message(  # type: ignore[union-attr]
+            chat_id=user_id,
+            text=(
+                "✅ *ስክሪንሾት ተቀብለናል!*\n\n"
+                f"📌 ትዕዛዝ ቁጥር: *#{order_id}*\n\n"
+                "⏳ ቡድናችን ክፍያዎን ካረጋገጠ በኋላ ያሳውቅዎታል። "
+                "ትዕግሥትዎ ያድርጉ! 🙏"
+            ),
+            parse_mode="Markdown",
+        ),
+        loop,
+    ).result(timeout=10)
+
+    return jsonify({"status": "ok", "order_id": order_id})
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Self-ping to prevent Render free-tier spin-down
+# ══════════════════════════════════════════════════════════════════════════════
 
 def self_ping() -> None:
-    """Ping our own URL every 10 minutes to prevent Render free tier spin-down."""
-    import time, urllib.request
     render_url = os.environ.get("RENDER_EXTERNAL_URL", "")
     if not render_url:
         logger.info("RENDER_EXTERNAL_URL not set — self-ping disabled.")
         return
     while True:
-        time.sleep(600)   # 10 minutes
+        time.sleep(600)
         try:
             urllib.request.urlopen(f"{render_url}/health", timeout=10)
             logger.info("Self-ping OK.")
         except Exception as e:
             logger.warning("Self-ping failed: %s", e)
 
+
 def run_flask() -> None:
     port = int(os.environ.get("PORT", 10000))
     flask_app.run(host="0.0.0.0", port=port)
 
 
-# ===========================================================================
-# Application setup
-# ===========================================================================
+# ══════════════════════════════════════════════════════════════════════════════
+# Telegram bot handlers
+# ══════════════════════════════════════════════════════════════════════════════
+
+def mini_app_keyboard() -> InlineKeyboardMarkup:
+    """Button that opens the Mini App."""
+    app_url = os.environ.get("RENDER_EXTERNAL_URL", "http://localhost:10000")
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "🎬 VideoAI ይክፈቱ",
+            web_app=WebAppInfo(url=app_url),
+        )
+    ]])
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    await db.get_or_create_user(
+        user.id, user.username, user.full_name or user.first_name or "User"
+    )
+    await update.message.reply_text(
+        f"👋 *እንኳን ደህና መጡ, {user.first_name}!*\n\n"
+        "🎬 *VideoAI* — AI ቪዲዮ ፈጣሪ\n\n"
+        "✨ አንድ ነፃ ቪዲዮ ትፈጥራለህ — ከዚያ ምዝገባ ያስፈልጋል።\n\n"
+        "👇 ከታች ያለውን ቁልፍ ጫን ለመጀመር፦",
+        parse_mode="Markdown",
+        reply_markup=mini_app_keyboard(),
+    )
+
+
+async def cmd_app(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "🎬 *VideoAI Mini App*\n\nቪዲዮ ለመፍጠር ከዚህ ይክፈቱ፦",
+        parse_mode="Markdown",
+        reply_markup=mini_app_keyboard(),
+    )
+
+
+async def cmd_mystatus(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user    = update.effective_user
+    status  = await db.get_user_status(user.id)
+    orders  = await db.get_user_orders(user.id)
+
+    label = {
+        "free":             "✨ 1 ነፃ ሙከራ አለዎት",
+        "pending":          "⏳ ክፍያ በማረጋገጥ ላይ",
+        "paid":             "✅ ምዝገባ ንቁ ነው",
+        "payment_required": "💳 ምዝገባ ያስፈልጋል",
+    }.get(status, status)
+
+    lines = [f"📊 *ሁኔታ:* {label}\n"]
+    for o in orders[:5]:
+        s_emoji = {"pending": "⏳", "verified": "✅", "rejected": "❌"}.get(o["status"], "❓")
+        lines.append(f"{s_emoji} ትዕዛዝ #{o['id']} — {o['price']} ብር — {o['status']}")
+        if o["status"] == "verified" and o.get("service_link"):
+            lines.append(f"   🔗 {o['service_link']}")
+
+    await update.message.reply_text(
+        "\n".join(lines),
+        parse_mode="Markdown",
+        reply_markup=mini_app_keyboard(),
+    )
+
+
+async def fallback_msg(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "🎬 VideoAI ለመጀመር /start ይጻፉ",
+        reply_markup=mini_app_keyboard(),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DB init hook
+# ══════════════════════════════════════════════════════════════════════════════
 
 async def post_init(app: Application) -> None:
     await db.init_db()
     logger.info("Database initialised.")
-    logger.info("ADMIN_IDS loaded: %s", config.ADMIN_IDS)
+    logger.info("ADMIN_IDS: %s", config.ADMIN_IDS)
     if not config.ADMIN_IDS:
-        logger.error("⚠️  ADMIN_IDS is empty! Set it in Render environment variables.")
+        logger.error("⚠️ ADMIN_IDS is empty — set it in Render environment variables!")
 
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Main
+# ══════════════════════════════════════════════════════════════════════════════
 
 def main() -> None:
+    global ptb_app
+
     if not config.BOT_TOKEN:
-        raise ValueError("BOT_TOKEN is not set in your .env file.")
+        raise ValueError("BOT_TOKEN is not set.")
 
-    # Start Flask health server + self-ping in daemon threads
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    logger.info("Flask health server started.")
+    # Start Flask + self-ping in daemon threads before PTB claims the event loop
+    threading.Thread(target=run_flask,  daemon=True).start()
+    logger.info("Flask server started.")
+    threading.Thread(target=self_ping,  daemon=True).start()
 
-    ping_thread = threading.Thread(target=self_ping, daemon=True)
-    ping_thread.start()
-
-    # Python 3.10+ (and 3.14) no longer create a default event loop
-    # automatically. Create one explicitly before PTB needs it.
+    # Explicitly create the asyncio event loop (required on Python 3.14)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    app = (
+    ptb_app = (
         Application.builder()
         .token(config.BOT_TOKEN)
         .post_init(post_init)
         .build()
     )
 
-    # ──────────────────────────────────────────────────────────────
-    # Conversation handler — covers the full subscription flow
-    # ──────────────────────────────────────────────────────────────
-    conv = ConversationHandler(
-        entry_points=[
-            CommandHandler("start",   cmd_start),
-            # Allow re-entry from buttons shown after END (cancel screen,
-            # post-screenshot screen, status screen)
-            CallbackQueryHandler(cmd_start,       pattern=r"^nav:home$"),
-            CallbackQueryHandler(cb_welcome,      pattern=r"^welcome:start$"),
-            CallbackQueryHandler(cb_status_check, pattern=r"^status:check$"),
-        ],
-        states={
-            # Welcome screen
-            STATE_WELCOME: [
-                CallbackQueryHandler(cb_welcome, pattern=r"^welcome:"),
-                CallbackQueryHandler(cb_nav,     pattern=r"^nav:"),
-            ],
-            # Step 1 – email count
-            STATE_CHOOSE_EMAIL_COUNT: [
-                CallbackQueryHandler(cb_choose_email_count, pattern=r"^emails:\d+$"),
-                CallbackQueryHandler(cb_nav,                pattern=r"^nav:"),
-            ],
-            # Step 2 – enter emails
-            STATE_ENTER_EMAILS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, msg_enter_email),
-                CallbackQueryHandler(cb_nav, pattern=r"^nav:"),
-            ],
-            # Step 3 – confirm summary
-            STATE_CONFIRM: [
-                CallbackQueryHandler(cb_confirm, pattern=r"^confirm:"),
-                CallbackQueryHandler(cb_nav,     pattern=r"^nav:"),
-            ],
-            # Step 4 – choose payment
-            STATE_CHOOSE_PAYMENT: [
-                CallbackQueryHandler(cb_choose_payment, pattern=r"^pay:"),
-                CallbackQueryHandler(cb_nav,            pattern=r"^nav:"),
-            ],
-            # Step 5 – screenshot
-            STATE_SEND_SCREENSHOT: [
-                MessageHandler(filters.PHOTO,                   msg_receive_screenshot),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, msg_receive_screenshot),
-                CallbackQueryHandler(cb_nav, pattern=r"^nav:"),
-            ],
-        },
-        fallbacks=[
-            CommandHandler("cancel", cmd_cancel),
-            CommandHandler("start",  cmd_start),
-        ],
-        allow_reentry=True,
-    )
+    ptb_app.add_handler(CommandHandler("start",    cmd_start))
+    ptb_app.add_handler(CommandHandler("app",      cmd_app))
+    ptb_app.add_handler(CommandHandler("mystatus", cmd_mystatus))
 
-    app.add_handler(conv)
+    register_admin_handlers(ptb_app)
 
-    app.add_handler(CommandHandler("mystatus", cmd_mystatus))
-
-    # Register admin commands
-    register_admin_handlers(app)
-
-    # Catch-all fallback for unrecognised messages
-    app.add_handler(MessageHandler(
+    ptb_app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND, fallback_msg
     ))
 
     logger.info("Bot is running…")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    ptb_app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
