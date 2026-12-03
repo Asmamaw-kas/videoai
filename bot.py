@@ -56,6 +56,25 @@ logger = logging.getLogger(__name__)
 ptb_app: Application | None = None
 
 # ---------------------------------------------------------------------------
+# Dedicated asyncio loop for database calls (runs in background thread)
+# ---------------------------------------------------------------------------
+db_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _run_db_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Background thread to run the dedicated asyncio event loop for DB."""
+    asyncio.set_event_loop(loop)
+    loop.run_forever()
+
+
+def run_async_db(coro):
+    """Run an async database call and wait for result (safe from Flask routes)."""
+    if db_loop is None:
+        raise RuntimeError("db_loop not initialized")
+    future = asyncio.run_coroutine_threadsafe(coro, db_loop)
+    return future.result(timeout=10)
+
+# ---------------------------------------------------------------------------
 # Flask app
 # ---------------------------------------------------------------------------
 flask_app = Flask(__name__, template_folder="templates", static_folder="static")
@@ -83,11 +102,11 @@ def api_status():
     user_id = request.args.get("user_id", type=int)
     if not user_id:
         return jsonify({"status": "free"})
-
-    status = asyncio.run_coroutine_threadsafe(
-        db.get_user_status(user_id), ptb_app.bot._connection._loop  # type: ignore[union-attr]
-    ).result(timeout=5)
-
+    try:
+        status = run_async_db(db.get_user_status(user_id))
+    except Exception as e:
+        logger.error("api_status error: %s", e)
+        return jsonify({"status": "free"})
     return jsonify({"status": status})
 
 
@@ -108,10 +127,11 @@ def api_payment_info():
 @flask_app.route("/api/prompts")
 def api_prompts():
     """Return all 3 preset prompt cards with their demo video URLs."""
-    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
-    presets = asyncio.run_coroutine_threadsafe(
-        db.get_all_presets(), loop
-    ).result(timeout=5)
+    try:
+        presets = run_async_db(db.get_all_presets())
+    except Exception as e:
+        logger.error("api_prompts error: %s", e)
+        return jsonify({"prompts": []})
     return jsonify({"prompts": presets})
 
 
@@ -130,16 +150,9 @@ def api_generate():
     if not user_id or not prompt:
         return jsonify({"status": "error", "message": "user_id and prompt required"}), 400
 
-    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
-
     # Ensure user record exists
-    asyncio.run_coroutine_threadsafe(
-        db.get_or_create_user(user_id, username, full_name), loop
-    ).result(timeout=5)
-
-    status = asyncio.run_coroutine_threadsafe(
-        db.get_user_status(user_id), loop
-    ).result(timeout=5)
+    run_async_db(db.get_or_create_user(user_id, username, full_name))
+    status = run_async_db(db.get_user_status(user_id))
 
     # Enforce: if free try already used and not paid → payment required
     if status not in ("free", "paid"):
@@ -147,85 +160,79 @@ def api_generate():
 
     if is_free and status == "free":
         # Consume the free try
-        asyncio.run_coroutine_threadsafe(
-            db.mark_free_used(user_id), loop
-        ).result(timeout=5)
+        run_async_db(db.mark_free_used(user_id))
 
         # Get the trial video URL for this slot
         video_url = ""
         if slot:
-            preset = asyncio.run_coroutine_threadsafe(
-                db.get_preset_by_slot(int(slot)), loop
-            ).result(timeout=5)
+            preset = run_async_db(db.get_preset_by_slot(int(slot)))
             if preset:
                 video_url = preset.get("video_url", "")
 
-        # Notify user via bot that free try was used
-        msg = (
-            f"🎬 *ቪዲዮ ትዕዛዝ ደርሷል!*\n\n"
-            f"📝 Prompt: `{prompt}`\n\n"
-            "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።\n\n"
-            "_(ይህ የነፃ ሙከራ ትዕዛዝ ነው)_"
-        )
-        asyncio.run_coroutine_threadsafe(
-            ptb_app.bot.send_message(  # type: ignore[union-attr]
-                chat_id=user_id, text=msg, parse_mode="Markdown"
-            ),
-            loop,
-        ).result(timeout=10)
-
-        # Notify admins about the free-try generation request
-        admin_msg = (
-            f"🆓 *ነፃ ሙከራ ትዕዛዝ*\n\n"
-            f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
-            f"📝 Prompt: `{prompt}`"
-        )
-        for admin_id in config.ADMIN_IDS:
+        # Notify user via bot
+        if ptb_app:
+            msg = (
+                f"🎬 *ቪዲዮ ትዕዛዝ ደርሷል!*\n\n"
+                f"📝 Prompt: `{prompt}`\n\n"
+                "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።\n\n"
+                "_(ይህ የነፃ ሙከራ ትዕዛዝ ነው)_"
+            )
             try:
                 asyncio.run_coroutine_threadsafe(
-                    ptb_app.bot.send_message(  # type: ignore[union-attr]
-                        chat_id=admin_id, text=admin_msg, parse_mode="Markdown"
-                    ),
-                    loop,
+                    ptb_app.bot.send_message(chat_id=user_id, text=msg, parse_mode="Markdown"),
+                    ptb_app.bot._connection._loop,
                 ).result(timeout=10)
             except Exception as e:
-                logger.warning("Could not notify admin %s: %s", admin_id, e)
+                logger.warning("Could not message user %s: %s", user_id, e)
+
+            admin_msg = (
+                f"🆓 *ነፃ ሙከራ ትዕዛዝ*\n\n"
+                f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
+                f"📝 Prompt: `{prompt}`"
+            )
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        ptb_app.bot.send_message(chat_id=admin_id, text=admin_msg, parse_mode="Markdown"),
+                        ptb_app.bot._connection._loop,
+                    ).result(timeout=10)
+                except Exception as e:
+                    logger.warning("Could not notify admin %s: %s", admin_id, e)
 
         return jsonify({
             "status": "ok",
             "message": "ቪዲዮ ትዕዛዝ ደርሷል! ሲጠናቀቅ በ Telegram እናሳውቅዎታል።",
-            "video_url": video_url,  # demo video for free try
+            "video_url": video_url,
         })
 
     if status == "paid":
-        # Paid user generation request
-        msg = (
-            f"🎬 *አዲስ ቪዲዮ ትዕዛዝ!*\n\n"
-            f"📝 Prompt: `{prompt}`\n\n"
-            "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።"
-        )
-        asyncio.run_coroutine_threadsafe(
-            ptb_app.bot.send_message(  # type: ignore[union-attr]
-                chat_id=user_id, text=msg, parse_mode="Markdown"
-            ),
-            loop,
-        ).result(timeout=10)
-
-        admin_msg = (
-            f"🎬 *የተከፈለ ቪዲዮ ትዕዛዝ*\n\n"
-            f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
-            f"📝 Prompt: `{prompt}`"
-        )
-        for admin_id in config.ADMIN_IDS:
+        if ptb_app:
+            msg = (
+                f"🎬 *አዲስ ቪዲዮ ትዕዛዝ!*\n\n"
+                f"📝 Prompt: `{prompt}`\n\n"
+                "⚙️ ቡድናችን ቪዲዮዎን ሲሰራ ቆይ። ሲጠናቀቅ እናሳውቅዎታል።"
+            )
             try:
                 asyncio.run_coroutine_threadsafe(
-                    ptb_app.bot.send_message(  # type: ignore[union-attr]
-                        chat_id=admin_id, text=admin_msg, parse_mode="Markdown"
-                    ),
-                    loop,
+                    ptb_app.bot.send_message(chat_id=user_id, text=msg, parse_mode="Markdown"),
+                    ptb_app.bot._connection._loop,
                 ).result(timeout=10)
             except Exception as e:
-                logger.warning("Could not notify admin %s: %s", admin_id, e)
+                logger.warning("Could not message user %s: %s", user_id, e)
+
+            admin_msg = (
+                f"🎬 *የተከፈለ ቪዲዮ ትዕዛዝ*\n\n"
+                f"👤 @{username or 'N/A'} (ID: `{user_id}`)\n"
+                f"📝 Prompt: `{prompt}`"
+            )
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        ptb_app.bot.send_message(chat_id=admin_id, text=admin_msg, parse_mode="Markdown"),
+                        ptb_app.bot._connection._loop,
+                    ).result(timeout=10)
+                except Exception as e:
+                    logger.warning("Could not notify admin %s: %s", admin_id, e)
 
         return jsonify({
             "status": "ok",
@@ -248,32 +255,22 @@ def api_payment():
     if not user_id or not screenshot:
         return jsonify({"status": "error", "message": "Missing fields"}), 400
 
-    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
-
     # Ensure user record
-    asyncio.run_coroutine_threadsafe(
-        db.get_or_create_user(user_id, username, full_name), loop
-    ).result(timeout=5)
+    run_async_db(db.get_or_create_user(user_id, username, full_name))
 
     # Create order in DB
-    order_id = asyncio.run_coroutine_threadsafe(
-        db.create_order(
-            user_id=user_id,
-            username=username,
-            full_name=full_name,
-            price=config.BASE_PRICE,
-        ),
-        loop,
-    ).result(timeout=5)
+    order_id = run_async_db(db.create_order(
+        user_id=user_id,
+        username=username,
+        full_name=full_name,
+        price=config.BASE_PRICE,
+    ))
 
     # Mark user as pending
-    asyncio.run_coroutine_threadsafe(
-        db.set_user_sub_status(user_id, "pending"), loop
-    ).result(timeout=5)
+    run_async_db(db.set_user_sub_status(user_id, "pending"))
 
-    # Read the screenshot bytes and forward to all admins via Telegram
+    # Read screenshot bytes and forward to admins via Telegram
     img_bytes = screenshot.read()
-    img_name  = screenshot.filename or "screenshot.jpg"
 
     admin_caption = (
         f"🔔 *አዲስ ክፍያ – ትዕዛዝ #{order_id}*\n\n"
@@ -287,43 +284,46 @@ def api_payment():
     )
 
     tg_file_id = None
-    for admin_id in config.ADMIN_IDS:
+    if ptb_app:
+        tg_loop = ptb_app.bot._connection._loop
+        for admin_id in config.ADMIN_IDS:
+            try:
+                sent = asyncio.run_coroutine_threadsafe(
+                    ptb_app.bot.send_photo(
+                        chat_id=admin_id,
+                        photo=io.BytesIO(img_bytes),
+                        caption=admin_caption,
+                        parse_mode="Markdown",
+                    ),
+                    tg_loop,
+                ).result(timeout=15)
+                if tg_file_id is None:
+                    tg_file_id = sent.photo[-1].file_id
+                logger.info("Admin %s notified for order #%s", admin_id, order_id)
+            except Exception as e:
+                logger.error("Could not notify admin %s: %s", admin_id, e)
+
+    # Store Telegram file_id
+    if tg_file_id:
+        run_async_db(db.update_payment(order_id, method, tg_file_id))
+
+    # Acknowledge user
+    if ptb_app:
         try:
-            sent = asyncio.run_coroutine_threadsafe(
-                ptb_app.bot.send_photo(  # type: ignore[union-attr]
-                    chat_id=admin_id,
-                    photo=io.BytesIO(img_bytes),
-                    caption=admin_caption,
+            asyncio.run_coroutine_threadsafe(
+                ptb_app.bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        "✅ *ስክሪንሾት ተቀብለናል!*\n\n"
+                        f"📌 ትዕዛዝ ቁጥር: *#{order_id}*\n\n"
+                        "⏳ ቡድናችን ክፍያዎን ካረጋገጠ በኋላ ያሳውቅዎታል። ትዕግሥትዎ ያድርጉ! 🙏"
+                    ),
                     parse_mode="Markdown",
                 ),
-                loop,
-            ).result(timeout=15)
-            if tg_file_id is None:
-                tg_file_id = sent.photo[-1].file_id
-            logger.info("Admin %s notified for order #%s", admin_id, order_id)
+                ptb_app.bot._connection._loop,
+            ).result(timeout=10)
         except Exception as e:
-            logger.error("Could not notify admin %s: %s", admin_id, e)
-
-    # Store the Telegram file_id so admin can re-view it later
-    if tg_file_id:
-        asyncio.run_coroutine_threadsafe(
-            db.update_payment(order_id, method, tg_file_id), loop
-        ).result(timeout=5)
-
-    # Acknowledge the user via bot
-    asyncio.run_coroutine_threadsafe(
-        ptb_app.bot.send_message(  # type: ignore[union-attr]
-            chat_id=user_id,
-            text=(
-                "✅ *ስክሪንሾት ተቀብለናል!*\n\n"
-                f"📌 ትዕዛዝ ቁጥር: *#{order_id}*\n\n"
-                "⏳ ቡድናችን ክፍያዎን ካረጋገጠ በኋላ ያሳውቅዎታል። "
-                "ትዕግሥትዎ ያድርጉ! 🙏"
-            ),
-            parse_mode="Markdown",
-        ),
-        loop,
-    ).result(timeout=10)
+            logger.warning("Could not ack user %s: %s", user_id, e)
 
     return jsonify({"status": "ok", "order_id": order_id})
 
@@ -439,17 +439,22 @@ async def post_init(app: Application) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def main() -> None:
-    global ptb_app
+    global ptb_app, db_loop
 
     if not config.BOT_TOKEN:
         raise ValueError("BOT_TOKEN is not set.")
+
+    # Start a dedicated asyncio loop for database calls (used by Flask routes)
+    db_loop = asyncio.new_event_loop()
+    threading.Thread(target=_run_db_loop, args=(db_loop,), daemon=True).start()
+    logger.info("DB event loop started.")
 
     # Start Flask + self-ping in daemon threads before PTB claims the event loop
     threading.Thread(target=run_flask,  daemon=True).start()
     logger.info("Flask server started.")
     threading.Thread(target=self_ping,  daemon=True).start()
 
-    # Explicitly create the asyncio event loop (required on Python 3.14)
+    # Explicitly create the asyncio event loop for PTB (required on Python 3.14)
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
