@@ -15,45 +15,52 @@
   <div id="screen-generate" class="screen active">
 
     <div class="header">
-      <div class="logo">🎬</div>
+      <div class="logo-wrap">
+        <span class="logo">🎬</span>
+        <div class="logo-glow"></div>
+      </div>
       <h1>VideoAI</h1>
-      <p class="subtitle">AI Video Generator</p>
+      <p class="subtitle">AI የቪዲዮ ፈጣሪ</p>
     </div>
 
-    <div class="card">
-      <label class="field-label">📝 ቪዲዮ ማፍጠሪያ ጥያቄ (Prompt)</label>
-      <textarea
-        id="prompt-input"
-        placeholder="ምሳሌ፦ A lion walking through a golden sunset savanna, cinematic 4K..."
-        rows="5"
-        maxlength="500"
-      ></textarea>
-      <div class="char-count"><span id="char-count">0</span>/500</div>
+    <!-- Status badge -->
+    <div id="status-banner" class="status-banner" style="display:none"></div>
 
-      <div id="free-badge" class="badge badge-free" style="display:none">
-        ✨ 1 ነፃ ሙከራ አለዎት!
-      </div>
-      <div id="paid-badge" class="badge badge-paid" style="display:none">
-        ✅ የተከፈለ — ሙሉ ተደራሽነት
-      </div>
-      <div id="pending-badge" class="badge badge-pending" style="display:none">
-        ⏳ ክፍያ በማረጋገጥ ላይ...
-      </div>
-
-      <button id="generate-btn" class="btn btn-primary" disabled>
-        <span id="btn-text">🎬 ቪዲዮ ፍጠር</span>
-        <span id="btn-spinner" class="spinner" style="display:none"></span>
-      </button>
+    <!-- Loading skeleton -->
+    <div id="prompts-loading" class="prompts-loading">
+      <div class="skeleton-card"></div>
+      <div class="skeleton-card"></div>
+      <div class="skeleton-card"></div>
     </div>
+
+    <!-- Prompt cards (injected by JS) -->
+    <div id="prompt-cards" class="prompt-cards" style="display:none"></div>
+
+    <!-- Selected prompt preview -->
+    <div id="selected-preview" class="selected-preview" style="display:none">
+      <div class="selected-label">✅ የተመረጠ ፕሮምፕት</div>
+      <div id="selected-text" class="selected-text"></div>
+    </div>
+
+    <!-- Generate button -->
+    <button id="generate-btn" class="btn btn-primary" disabled>
+      <span id="btn-icon">🎬</span>
+      <span id="btn-text">ፕሮምፕት ምረጥ</span>
+      <span id="btn-spinner" class="spinner" style="display:none"></span>
+    </button>
 
     <!-- Result area -->
-    <div id="result-area" class="card result-card" style="display:none">
-      <div class="result-header">🎉 ቪዲዮዎ ተፈጥሯል!</div>
+    <div id="result-area" class="result-area" style="display:none">
+      <div class="result-header">
+        <span class="result-icon">🎉</span>
+        <span>ቪዲዮዎ ዝግጁ ነው!</span>
+      </div>
       <div id="result-content"></div>
       <button class="btn btn-secondary" onclick="resetGenerator()">🔄 አዲስ ቪዲዮ ፍጠር</button>
     </div>
 
-  </div>
+  </div><!-- /screen-generate -->
+
 
   <!-- ═══════════════════════════════════════
        SCREEN 2: PAYMENT REQUIRED
@@ -61,51 +68,52 @@
   <div id="screen-payment" class="screen">
 
     <div class="header">
-      <div class="logo">💳</div>
-      <h1>ክፍያ ያስፈልጋል</h1>
-      <p class="subtitle">ነፃ ሙከራዎ አልቋል</p>
+      <div class="logo-wrap">
+        <span class="logo">💳</span>
+        <div class="logo-glow" style="background:var(--accent2);"></div>
+      </div>
+      <h1>ምዝገባ ያስፈልጋል</h1>
+      <p class="subtitle">ነፃ ሙከራዎ አልቋል — ሙሉ ተደራሽነት ያግኙ</p>
     </div>
 
     <div class="card">
       <div class="price-box">
         <div class="price-label">የደንበኝነት ምዝገባ ዋጋ</div>
         <div class="price-amount" id="price-display">490 ብር</div>
-        <div class="price-sub">ያልተወሰነ ቪዲዮ ትፍጠራለህ</div>
+        <div class="price-sub">ያልተወሰነ ቪዲዮ ፍጠር ✨</div>
       </div>
 
-      <div class="payment-methods">
-        <p class="field-label">💳 የክፍያ ዘዴ ይምረጡ</p>
-        <div class="method-grid">
-          <div class="method-card" id="method-cbe" onclick="selectMethod('CBE')">
-            <div class="method-icon">🏦</div>
-            <div class="method-name">CBE ባንክ</div>
-          </div>
-          <div class="method-card" id="method-telebirr" onclick="selectMethod('Telebirr')">
-            <div class="method-icon">📱</div>
-            <div class="method-name">Telebirr</div>
-          </div>
+      <p class="field-label">💳 የክፍያ ዘዴ ምረጥ</p>
+      <div class="method-grid">
+        <div class="method-card" id="method-cbe" onclick="selectMethod('CBE')">
+          <div class="method-icon">🏦</div>
+          <div class="method-name">CBE ባንክ</div>
         </div>
-      </div>
-
-      <div id="payment-details" class="payment-details" style="display:none">
-        <div class="detail-row">
-          <span class="detail-label" id="detail-label"></span>
-          <span class="detail-value" id="detail-account"></span>
-          <button class="copy-btn" onclick="copyAccount()">📋 ቅዳ</button>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">የባለቤት ስም</span>
-          <span class="detail-value" id="detail-name"></span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">መጠን</span>
-          <span class="detail-value" id="detail-amount"></span>
+        <div class="method-card" id="method-telebirr" onclick="selectMethod('Telebirr')">
+          <div class="method-icon">📱</div>
+          <div class="method-name">Telebirr</div>
         </div>
       </div>
     </div>
 
+    <div id="payment-details" class="card payment-details-card" style="display:none">
+      <div class="detail-row">
+        <span class="detail-label" id="detail-label">ቁጥር</span>
+        <span class="detail-value" id="detail-account">—</span>
+        <button class="copy-btn" onclick="copyAccount()">📋 ቅዳ</button>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">ስም</span>
+        <span class="detail-value" id="detail-name">—</span>
+      </div>
+      <div class="detail-row">
+        <span class="detail-label">መጠን</span>
+        <span class="detail-value" id="detail-amount">—</span>
+      </div>
+    </div>
+
     <div id="upload-section" class="card" style="display:none">
-      <label class="field-label">📸 የክፍያ ስክሪንሾት ይላኩ</label>
+      <label class="field-label">📸 የክፍያ ስክሪንሾት ላክ</label>
       <div class="upload-area" id="upload-area" onclick="document.getElementById('screenshot-input').click()">
         <div class="upload-icon">📤</div>
         <div class="upload-text">ፎቶ ለመምረጥ ይጫኑ</div>
@@ -120,25 +128,32 @@
     </div>
 
     <button class="btn btn-ghost" onclick="showScreen('screen-generate')">◀️ ተመለስ</button>
-  </div>
+
+  </div><!-- /screen-payment -->
+
 
   <!-- ═══════════════════════════════════════
        SCREEN 3: WAITING FOR APPROVAL
   ═══════════════════════════════════════ -->
   <div id="screen-waiting" class="screen">
     <div class="waiting-container">
-      <div class="waiting-icon">⏳</div>
+      <div class="waiting-rings">
+        <div class="ring ring1"></div>
+        <div class="ring ring2"></div>
+        <div class="ring ring3"></div>
+        <div class="waiting-icon">⏳</div>
+      </div>
       <h2>ክፍያ እየተረጋገጠ ነው</h2>
       <p>ቡድናችን ስክሪንሾትዎን ካረጋገጠ በኋላ<br/>በ Telegram ያሳውቅዎታል።</p>
-      <div class="order-info">
+      <div class="order-badge">
         <span>📌 ትዕዛዝ ቁጥር</span>
         <strong id="waiting-order-id">#—</strong>
       </div>
-      <div class="pulse-ring"></div>
     </div>
     <button class="btn btn-ghost" onclick="Telegram.WebApp.close()">✖ ዝጋ</button>
-  </div>
+  </div><!-- /screen-waiting -->
 
+  <div id="toast"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

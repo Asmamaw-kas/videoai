@@ -46,6 +46,24 @@ CREATE TABLE IF NOT EXISTS users (
 )
 """
 
+# Stores the 3 preset prompt slots with their demo video URLs.
+# slot: 1, 2, or 3
+CREATE_TRIAL_VIDEOS_TABLE = """
+CREATE TABLE IF NOT EXISTS trial_videos (
+    slot         INTEGER PRIMARY KEY,   -- 1 | 2 | 3
+    prompt_label TEXT    NOT NULL,      -- short display title
+    prompt_text  TEXT    NOT NULL,      -- the full prompt shown to users
+    video_url    TEXT    NOT NULL DEFAULT ''  -- demo video link
+)
+"""
+
+# Default preset prompts inserted once on first run
+DEFAULT_PRESETS = [
+    (1, "🌅 የፀሐይ መጥለቅ", "A stunning golden sunset over the African savanna with silhouettes of acacia trees, cinematic 4K drone shot, warm orange and purple tones"),
+    (2, "🏙️ የወደፊቱ ከተማ", "A futuristic city skyline at night with neon lights reflecting on rain-soaked streets, cyberpunk aesthetic, ultra-detailed 4K"),
+    (3, "🌊 የባህር ማዕበል", "Powerful ocean waves crashing against rocky cliffs at sunrise, slow-motion cinematic footage, crystal clear water, 4K resolution"),
+]
+
 # ---------------------------------------------------------------------------
 # Initialise
 # ---------------------------------------------------------------------------
@@ -55,6 +73,7 @@ async def init_db() -> None:
         await db.execute(CREATE_SETTINGS_TABLE)
         await db.execute(CREATE_ORDERS_TABLE)
         await db.execute(CREATE_USERS_TABLE)
+        await db.execute(CREATE_TRIAL_VIDEOS_TABLE)
         # Non-destructive migrations: add columns if they don't exist yet
         for col, definition in [
             ("prompt",     "TEXT"),
@@ -64,6 +83,14 @@ async def init_db() -> None:
                 await db.execute(f"ALTER TABLE orders ADD COLUMN {col} {definition}")
             except Exception:
                 pass   # column already exists
+        # Insert default presets if the table is empty
+        async with db.execute("SELECT COUNT(*) FROM trial_videos") as cursor:
+            count = (await cursor.fetchone())[0]
+        if count == 0:
+            await db.executemany(
+                "INSERT INTO trial_videos (slot, prompt_label, prompt_text) VALUES (?, ?, ?)",
+                DEFAULT_PRESETS,
+            )
         await db.commit()
 
 
@@ -281,3 +308,49 @@ async def get_user_orders(user_id: int) -> list[dict]:
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Trial Videos (preset prompts)
+# ---------------------------------------------------------------------------
+
+async def get_all_presets() -> list[dict]:
+    """Return all 3 preset prompt cards ordered by slot."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT slot, prompt_label, prompt_text, video_url FROM trial_videos ORDER BY slot"
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]
+
+
+async def get_preset_by_slot(slot: int) -> dict | None:
+    """Retrieve a single preset by slot number (1-3)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM trial_videos WHERE slot = ?", (slot,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
+async def set_preset_video_url(slot: int, video_url: str) -> None:
+    """Update the video_url for a preset slot."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE trial_videos SET video_url = ? WHERE slot = ?",
+            (video_url, slot),
+        )
+        await db.commit()
+
+
+async def set_preset_prompt(slot: int, label: str, text: str) -> None:
+    """Update the prompt label and text for a preset slot."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE trial_videos SET prompt_label = ?, prompt_text = ? WHERE slot = ?",
+            (label, text, slot),
+        )
+        await db.commit()

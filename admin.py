@@ -287,6 +287,71 @@ async def cmd_previewinstruction(update: Update, context: ContextTypes.DEFAULT_T
     )
 
 
+# ── /addvideo <slot> <url> ────────────────────────────────────────────────────
+
+@admin_only
+async def cmd_addvideo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Set the demo video URL for a preset prompt slot.
+    Usage: /addvideo <slot 1-3> <url>
+    Example: /addvideo 1 https://example.com/video.mp4
+    """
+    args = context.args or []
+    if len(args) < 2:
+        await update.message.reply_text(
+            "Usage: /addvideo <slot> <url>\n"
+            "Slots: 1, 2, or 3\n\n"
+            "Example:\n/addvideo 1 https://example.com/sunset.mp4"
+        )
+        return
+
+    try:
+        slot = int(args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Slot must be 1, 2, or 3.")
+        return
+
+    if slot not in (1, 2, 3):
+        await update.message.reply_text("❌ Slot must be 1, 2, or 3.")
+        return
+
+    video_url = args[1].strip()
+    if not video_url.startswith(("http://", "https://")):
+        await update.message.reply_text("❌ URL must start with http:// or https://")
+        return
+
+    await db.set_preset_video_url(slot, video_url)
+    preset = await db.get_preset_by_slot(slot)
+    await update.message.reply_text(
+        f"✅ *Slot {slot} video updated!*\n\n"
+        f"📌 Label: {preset['prompt_label']}\n"
+        f"🎬 URL: `{video_url}`",
+        parse_mode="Markdown",
+    )
+
+
+# ── /listvideos ───────────────────────────────────────────────────────────────
+
+@admin_only
+async def cmd_listvideos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show all 3 preset prompt slots and their current video URLs."""
+    presets = await db.get_all_presets()
+    if not presets:
+        await update.message.reply_text("❌ No presets found in DB.")
+        return
+
+    lines = ["🎬 *Preset Prompt Slots:*\n"]
+    for p in presets:
+        url_display = p["video_url"] or "_(not set)_"
+        lines.append(
+            f"*Slot {p['slot']}* — {p['prompt_label']}\n"
+            f"   📝 `{p['prompt_text'][:60]}...`\n"
+            f"   🔗 {url_display}\n"
+            f"   👉 `/addvideo {p['slot']} <url>`\n"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
 # ── Registration ──────────────────────────────────────────────────────────────
 
 def register_admin_handlers(app: Application) -> None:
@@ -298,3 +363,5 @@ def register_admin_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("setinstruction",     cmd_setinstruction))
     app.add_handler(CommandHandler("clearinstruction",   cmd_clearinstruction))
     app.add_handler(CommandHandler("previewinstruction", cmd_previewinstruction))
+    app.add_handler(CommandHandler("addvideo",           cmd_addvideo))
+    app.add_handler(CommandHandler("listvideos",         cmd_listvideos))

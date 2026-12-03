@@ -3,41 +3,38 @@
    Telegram WebApp SDK integration
 ══════════════════════════════════════════ */
 
-const tg     = window.Telegram.WebApp;
+const tg       = window.Telegram.WebApp;
 const initData = tg.initData || "";
 const user     = tg.initDataUnsafe?.user || {};
 
 // ── State ─────────────────────────────────
 let state = {
-  userId:        user.id       || null,
-  username:      user.username || null,
-  fullName:      (user.first_name || "") + (user.last_name ? " " + user.last_name : ""),
-  status:        "loading",   // loading | free | paid | pending
+  userId:         user.id       || null,
+  username:       user.username || null,
+  fullName:       (user.first_name || "") + (user.last_name ? " " + user.last_name : ""),
+  status:         "loading",   // loading | free | paid | pending | payment_required
+  selectedSlot:   null,        // 1 | 2 | 3
+  selectedPrompt: null,        // full prompt text of selected card
+  presets:        [],          // array of {slot, prompt_label, prompt_text, video_url}
   selectedMethod: null,
   screenshotFile: null,
   orderId:        null,
   accountToCopy:  "",
+  paymentInfo:    {},
 };
 
 // ── Init ──────────────────────────────────
 tg.ready();
 tg.expand();
 tg.setHeaderColor("bg_color");
-addToast();   // inject toast element
 
 window.addEventListener("DOMContentLoaded", async () => {
-  setupPromptCounter();
-  await loadUserStatus();
+  await Promise.all([loadPresets(), loadUserStatus(), loadPaymentInfo()]);
 });
 
-// ── Toast helper ──────────────────────────
-function addToast() {
-  if (document.getElementById("toast")) return;
-  const t = document.createElement("div");
-  t.id = "toast";
-  document.body.appendChild(t);
-}
-
+// ══════════════════════════════════════════
+// TOAST
+// ══════════════════════════════════════════
 function showToast(msg, duration = 2500) {
   const t = document.getElementById("toast");
   t.textContent = msg;
@@ -45,42 +42,28 @@ function showToast(msg, duration = 2500) {
   setTimeout(() => t.classList.remove("show"), duration);
 }
 
-// ── Prompt counter ─────────────────────────
-function setupPromptCounter() {
-  const ta  = document.getElementById("prompt-input");
-  const cnt = document.getElementById("char-count");
-  const btn = document.getElementById("generate-btn");
-
-  ta.addEventListener("input", () => {
-    const len = ta.value.length;
-    cnt.textContent = len;
-    btn.disabled = len < 10;
-  });
-}
-
-// ── Screen switcher ───────────────────────
+// ══════════════════════════════════════════
+// SCREEN SWITCHER
+// ══════════════════════════════════════════
 function showScreen(id) {
   document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
   document.getElementById(id).classList.add("active");
-  window.scrollTo(0, 0);
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 // ══════════════════════════════════════════
-// LOAD USER STATUS from backend
+// LOAD USER STATUS
 // ══════════════════════════════════════════
 async function loadUserStatus() {
   if (!state.userId) {
-    // Not opened inside Telegram — show free for testing
     setStatus("free");
     return;
   }
-
   try {
     const res  = await fetch(`/api/status?user_id=${state.userId}`);
     const data = await res.json();
     setStatus(data.status);
-  } catch (e) {
-    console.error("Status load failed", e);
+  } catch {
     setStatus("free");
   }
 }
@@ -88,72 +71,186 @@ async function loadUserStatus() {
 function setStatus(s) {
   state.status = s;
 
-  // Hide all badges
-  ["free-badge","paid-badge","pending-badge"].forEach(id => {
-    document.getElementById(id).style.display = "none";
-  });
+  const banner = document.getElementById("status-banner");
+  const configs = {
+    free:             { show: true,  cls: "banner-free",    text: "✨ 1 ነፃ ሙከራ አለዎት — ፕሮምፕት ምረጡ!" },
+    paid:             { show: true,  cls: "banner-paid",    text: "✅ ምዝገባ ንቁ ነው — ሙሉ ተደራሽነት አለዎት" },
+    pending:          { show: true,  cls: "banner-pending", text: "⏳ ክፍያ በማረጋገጥ ላይ ነው..." },
+    payment_required: { show: true,  cls: "banner-warn",    text: "💳 ምዝገባ ያስፈልጋል — ነፃ ሙከራ ጥቅም ላይ ውሏል" },
+    loading:          { show: false, cls: "",               text: "" },
+  };
 
-  const btn = document.getElementById("generate-btn");
+  const cfg = configs[s] || configs.loading;
+  banner.className = `status-banner ${cfg.cls}`;
+  banner.textContent = cfg.text;
+  banner.style.display = cfg.show ? "flex" : "none";
 
-  if (s === "free") {
-    document.getElementById("free-badge").style.display = "inline-block";
-    btn.disabled = document.getElementById("prompt-input").value.length < 10;
+  refreshGenerateButton();
+}
 
-  } else if (s === "paid") {
-    document.getElementById("paid-badge").style.display = "inline-block";
-    btn.disabled = document.getElementById("prompt-input").value.length < 10;
-
-  } else if (s === "pending") {
-    document.getElementById("pending-badge").style.display = "inline-block";
-    btn.disabled = true;
-    btn.querySelector("#btn-text").textContent = "⏳ ክፍያ በማረጋገጥ ላይ...";
+// ══════════════════════════════════════════
+// LOAD PRESETS
+// ══════════════════════════════════════════
+async function loadPresets() {
+  try {
+    const res  = await fetch("/api/prompts");
+    const data = await res.json();
+    state.presets = data.prompts || [];
+  } catch {
+    state.presets = [];
   }
+  renderPromptCards();
+}
+
+function renderPromptCards() {
+  const loading = document.getElementById("prompts-loading");
+  const container = document.getElementById("prompt-cards");
+
+  loading.style.display = "none";
+  container.style.display = "flex";
+  container.innerHTML = "";
+
+  if (!state.presets.length) {
+    container.innerHTML = '<p style="color:var(--hint);text-align:center;padding:20px;">ፕሮምፕቶች አልተገኙም።</p>';
+    return;
+  }
+
+  // Emoji decorations per slot
+  const decorations = ["🌅", "🏙️", "🌊"];
+
+  state.presets.forEach((preset, i) => {
+    const card = document.createElement("div");
+    card.className = "prompt-card";
+    card.dataset.slot = preset.slot;
+    card.setAttribute("role", "button");
+    card.setAttribute("tabindex", "0");
+
+    card.innerHTML = `
+      <div class="prompt-card-inner">
+        <div class="prompt-emoji">${decorations[i] || "🎬"}</div>
+        <div class="prompt-card-body">
+          <div class="prompt-title">${escHtml(preset.prompt_label)}</div>
+          <div class="prompt-desc">${escHtml(preset.prompt_text)}</div>
+        </div>
+        <div class="prompt-check" id="check-${preset.slot}">✓</div>
+      </div>
+      ${preset.video_url ? `<div class="has-preview-badge">🎬 ቅድሚያ ቪዲዮ ይመልከቱ</div>` : ""}
+    `;
+
+    card.addEventListener("click",   () => selectCard(preset.slot));
+    card.addEventListener("keydown",  e => { if (e.key === "Enter" || e.key === " ") selectCard(preset.slot); });
+
+    container.appendChild(card);
+  });
+}
+
+function selectCard(slot) {
+  state.selectedSlot = slot;
+  const preset = state.presets.find(p => p.slot === slot);
+  if (!preset) return;
+
+  state.selectedPrompt = preset.prompt_text;
+
+  // Update card highlight
+  document.querySelectorAll(".prompt-card").forEach(c => c.classList.remove("selected"));
+  const card = document.querySelector(`.prompt-card[data-slot="${slot}"]`);
+  if (card) {
+    card.classList.add("selected");
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  // Show selected preview
+  const preview = document.getElementById("selected-preview");
+  document.getElementById("selected-text").textContent = preset.prompt_text;
+  preview.style.display = "block";
+
+  // Haptic feedback
+  if (tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+
+  refreshGenerateButton();
+}
+
+function refreshGenerateButton() {
+  const btn     = document.getElementById("generate-btn");
+  const btnIcon = document.getElementById("btn-icon");
+  const btnText = document.getElementById("btn-text");
+
+  if (state.status === "pending") {
+    btn.disabled      = true;
+    btnIcon.textContent = "⏳";
+    btnText.textContent = "ክፍያ በማረጋገጥ ላይ...";
+    return;
+  }
+
+  if (!state.selectedSlot) {
+    btn.disabled      = true;
+    btnIcon.textContent = "🎬";
+    btnText.textContent = "ፕሮምፕት ምረጥ";
+    return;
+  }
+
+  if (state.status === "free") {
+    btn.disabled      = false;
+    btnIcon.textContent = "✨";
+    btnText.textContent = "ነፃ ሙከራ — ቪዲዮ ፍጠር";
+    return;
+  }
+
+  if (state.status === "paid") {
+    btn.disabled      = false;
+    btnIcon.textContent = "🎬";
+    btnText.textContent = "ቪዲዮ ፍጠር";
+    return;
+  }
+
+  // payment_required or unknown
+  btn.disabled      = false;
+  btnIcon.textContent = "💳";
+  btnText.textContent = "ምዝገባ ያስፈልጋል";
 }
 
 // ══════════════════════════════════════════
 // GENERATE BUTTON
 // ══════════════════════════════════════════
-async function handleGenerate() {
-  if (state.status === "pending") return;
-
-  const prompt = document.getElementById("prompt-input").value.trim();
-  if (prompt.length < 10) return;
-
-  if (state.status === "free") {
-    // Use the free try
-    await runGenerate(prompt, true);
-
-  } else if (state.status === "paid") {
-    await runGenerate(prompt, false);
-
-  } else {
-    // Not loaded yet
-    showScreen("screen-payment");
-  }
-}
-
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("generate-btn").addEventListener("click", handleGenerate);
 });
 
-async function runGenerate(prompt, isFree) {
+async function handleGenerate() {
+  if (!state.selectedSlot || !state.selectedPrompt) return;
+
+  if (state.status === "pending") return;
+
+  if (state.status === "payment_required") {
+    showScreen("screen-payment");
+    return;
+  }
+
+  const isFree = state.status === "free";
+  await runGenerate(state.selectedPrompt, state.selectedSlot, isFree);
+}
+
+async function runGenerate(prompt, slot, isFree) {
   const btn     = document.getElementById("generate-btn");
+  const btnIcon = document.getElementById("btn-icon");
   const btnText = document.getElementById("btn-text");
   const spinner = document.getElementById("btn-spinner");
 
-  btn.disabled       = true;
-  btnText.style.display  = "none";
-  spinner.style.display  = "inline-block";
+  btn.disabled          = true;
+  btnIcon.style.display = "none";
+  btnText.style.display = "none";
+  spinner.style.display = "inline-block";
 
   try {
     const res = await fetch("/api/generate", {
-      method: "POST",
+      method:  "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         user_id:   state.userId,
         username:  state.username,
         full_name: state.fullName,
         prompt:    prompt,
+        slot:      slot,
         is_free:   isFree,
         init_data: initData,
       }),
@@ -162,10 +259,8 @@ async function runGenerate(prompt, isFree) {
     const data = await res.json();
 
     if (data.status === "ok") {
-      showResult(data.message || "ቪዲዮዎ ዝግጁ ነው!");
-      if (isFree) setStatus("paid_required");   // used free try — next needs payment
-      // After free try, reload status to reflect server truth
-      await loadUserStatus();
+      await loadUserStatus();  // Refresh status after generation
+      showResult(data.message || "ቪዲዮ ትዕዛዝ ደርሷል!", data.video_url || "");
 
     } else if (data.status === "payment_required") {
       showScreen("screen-payment");
@@ -174,92 +269,122 @@ async function runGenerate(prompt, isFree) {
       showToast("❌ ስህተት ተፈጥሯል። እንደገና ይሞክሩ።");
     }
 
-  } catch (e) {
-    console.error(e);
+  } catch {
     showToast("❌ ኔትወርክ ስህተት። እንደገና ይሞክሩ።");
   } finally {
-    btn.disabled       = false;
-    btnText.style.display  = "inline";
-    spinner.style.display  = "none";
+    btnIcon.style.display = "inline";
+    btnText.style.display = "inline";
+    spinner.style.display = "none";
+    refreshGenerateButton();
   }
 }
 
-function showResult(message) {
-  const area = document.getElementById("result-area");
-  document.getElementById("result-content").textContent = message;
+function showResult(message, videoUrl) {
+  const area    = document.getElementById("result-area");
+  const content = document.getElementById("result-content");
+
+  content.innerHTML = "";
+
+  // Message paragraph
+  const msgEl = document.createElement("p");
+  msgEl.className = "result-message";
+  msgEl.textContent = message;
+  content.appendChild(msgEl);
+
+  // Video preview if URL is available
+  if (videoUrl) {
+    const videoWrap = document.createElement("div");
+    videoWrap.className = "video-preview-wrap";
+
+    // Try embedding as <video> first; fall back to link
+    const isDirectVideo = /\.(mp4|webm|mov|ogg)(\?|$)/i.test(videoUrl);
+    if (isDirectVideo) {
+      const video = document.createElement("video");
+      video.src         = videoUrl;
+      video.controls    = true;
+      video.autoplay    = false;
+      video.className   = "video-player";
+      video.playsInline = true;
+      videoWrap.appendChild(video);
+    } else {
+      const link = document.createElement("a");
+      link.href      = videoUrl;
+      link.target    = "_blank";
+      link.rel       = "noopener noreferrer";
+      link.className = "video-link-btn";
+      link.textContent = "▶️ ቪዲዮ ለመመልከት ጫን";
+      videoWrap.appendChild(link);
+    }
+
+    content.appendChild(videoWrap);
+  }
+
   area.style.display = "block";
   area.scrollIntoView({ behavior: "smooth" });
 }
 
 function resetGenerator() {
-  document.getElementById("result-area").style.display = "none";
-  document.getElementById("prompt-input").value = "";
-  document.getElementById("char-count").textContent = "0";
-  document.getElementById("generate-btn").disabled = true;
+  document.getElementById("result-area").style.display    = "none";
+  document.getElementById("selected-preview").style.display = "none";
+
+  // Deselect all cards
+  document.querySelectorAll(".prompt-card").forEach(c => c.classList.remove("selected"));
+  state.selectedSlot   = null;
+  state.selectedPrompt = null;
+
+  refreshGenerateButton();
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 // ══════════════════════════════════════════
-// PAYMENT — method selection
+// PAYMENT INFO
 // ══════════════════════════════════════════
-
-// Payment info is injected by Flask via /api/payment-info
-let paymentInfo = {};
-
 async function loadPaymentInfo() {
   try {
     const res  = await fetch("/api/payment-info");
-    paymentInfo = await res.json();
-  } catch (e) {
-    console.error("Could not load payment info", e);
+    state.paymentInfo = await res.json();
+    const price = state.paymentInfo.price || 490;
+    document.getElementById("price-display").textContent = `${price} ብር`;
+  } catch {
+    // ignore
   }
 }
-
-// Load on page ready
-document.addEventListener("DOMContentLoaded", loadPaymentInfo);
 
 function selectMethod(method) {
   state.selectedMethod = method;
 
-  // Highlight selected card
   document.querySelectorAll(".method-card").forEach(c => c.classList.remove("selected"));
   document.getElementById(`method-${method.toLowerCase()}`).classList.add("selected");
 
-  // Fill in account details
-  const details = document.getElementById("payment-details");
-  const label   = document.getElementById("detail-label");
-  const account = document.getElementById("detail-account");
-  const name    = document.getElementById("detail-name");
-  const amount  = document.getElementById("detail-amount");
-
+  const pi = state.paymentInfo;
   if (method === "CBE") {
-    label.textContent   = "የባንክ ቁጥር";
-    account.textContent = paymentInfo.cbe_account  || "—";
-    state.accountToCopy = paymentInfo.cbe_account  || "";
+    document.getElementById("detail-label").textContent   = "የባንክ ቁጥር";
+    document.getElementById("detail-account").textContent = pi.cbe_account  || "—";
+    state.accountToCopy = pi.cbe_account || "";
   } else {
-    label.textContent   = "ስልክ ቁጥር";
-    account.textContent = paymentInfo.telebirr_account || "—";
-    state.accountToCopy = paymentInfo.telebirr_account || "";
+    document.getElementById("detail-label").textContent   = "ስልክ ቁጥር";
+    document.getElementById("detail-account").textContent = pi.telebirr_account || "—";
+    state.accountToCopy = pi.telebirr_account || "";
   }
 
-  name.textContent   = paymentInfo.account_name || "—";
-  amount.textContent = `${paymentInfo.price || 490} ብር`;
+  document.getElementById("detail-name").textContent   = pi.account_name || "—";
+  document.getElementById("detail-amount").textContent = `${pi.price || 490} ብር`;
 
-  details.style.display = "block";
-  document.getElementById("upload-section").style.display = "block";
+  document.getElementById("payment-details").style.display = "block";
+  document.getElementById("upload-section").style.display  = "block";
+
+  if (tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
 }
 
 function copyAccount() {
   if (!state.accountToCopy) return;
   navigator.clipboard.writeText(state.accountToCopy)
     .then(() => showToast("✅ ተቀድቷል!"))
-    .catch(() => {
-      // Fallback for environments without clipboard API
-      showToast(state.accountToCopy);
-    });
+    .catch(() => showToast(state.accountToCopy));
 }
 
 // ══════════════════════════════════════════
-// SCREENSHOT PREVIEW & SUBMIT
+// SCREENSHOT + SUBMIT
 // ══════════════════════════════════════════
 function previewScreenshot(event) {
   const file = event.target.files[0];
@@ -268,10 +393,10 @@ function previewScreenshot(event) {
   state.screenshotFile = file;
 
   const preview = document.getElementById("screenshot-preview");
-  preview.src = URL.createObjectURL(file);
+  preview.src           = URL.createObjectURL(file);
   preview.style.display = "block";
 
-  document.getElementById("upload-area").style.display = "none";
+  document.getElementById("upload-area").style.display        = "none";
   document.getElementById("submit-payment-btn").style.display = "flex";
 }
 
@@ -281,13 +406,13 @@ async function submitPayment() {
     return;
   }
 
-  const submitBtn = document.getElementById("submit-payment-btn");
-  const submitText   = document.getElementById("submit-text");
-  const submitSpinner = document.getElementById("submit-spinner");
+  const btn     = document.getElementById("submit-payment-btn");
+  const btnText = document.getElementById("submit-text");
+  const spinner = document.getElementById("submit-spinner");
 
-  submitBtn.disabled        = true;
-  submitText.style.display  = "none";
-  submitSpinner.style.display = "inline-block";
+  btn.disabled            = true;
+  btnText.style.display   = "none";
+  spinner.style.display   = "inline-block";
 
   try {
     const formData = new FormData();
@@ -298,10 +423,7 @@ async function submitPayment() {
     formData.append("screenshot", state.screenshotFile);
     formData.append("init_data",  initData);
 
-    const res  = await fetch("/api/payment", {
-      method: "POST",
-      body: formData,
-    });
+    const res  = await fetch("/api/payment", { method: "POST", body: formData });
     const data = await res.json();
 
     if (data.status === "ok") {
@@ -310,16 +432,25 @@ async function submitPayment() {
       showScreen("screen-waiting");
     } else {
       showToast("❌ ስህተት: " + (data.message || "እንደገና ይሞክሩ"));
-      submitBtn.disabled          = false;
-      submitText.style.display    = "inline";
-      submitSpinner.style.display = "none";
+      btn.disabled          = false;
+      btnText.style.display = "inline";
+      spinner.style.display = "none";
     }
-
-  } catch (e) {
-    console.error(e);
+  } catch {
     showToast("❌ ኔትወርክ ስህተት። እንደገና ይሞክሩ።");
-    submitBtn.disabled          = false;
-    submitText.style.display    = "inline";
-    submitSpinner.style.display = "none";
+    btn.disabled          = false;
+    btnText.style.display = "inline";
+    spinner.style.display = "none";
   }
+}
+
+// ══════════════════════════════════════════
+// HELPERS
+// ══════════════════════════════════════════
+function escHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }

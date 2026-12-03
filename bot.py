@@ -103,6 +103,18 @@ def api_payment_info():
     })
 
 
+# ── API: preset prompts ───────────────────────────────────────────────────────
+
+@flask_app.route("/api/prompts")
+def api_prompts():
+    """Return all 3 preset prompt cards with their demo video URLs."""
+    loop = ptb_app.bot._connection._loop  # type: ignore[union-attr]
+    presets = asyncio.run_coroutine_threadsafe(
+        db.get_all_presets(), loop
+    ).result(timeout=5)
+    return jsonify({"prompts": presets})
+
+
 # ── API: generate ─────────────────────────────────────────────────────────────
 
 @flask_app.route("/api/generate", methods=["POST"])
@@ -113,6 +125,7 @@ def api_generate():
     full_name = data.get("full_name") or "Unknown"
     prompt    = (data.get("prompt") or "").strip()
     is_free   = bool(data.get("is_free", False))
+    slot      = data.get("slot")  # which preset slot was selected (1-3)
 
     if not user_id or not prompt:
         return jsonify({"status": "error", "message": "user_id and prompt required"}), 400
@@ -137,6 +150,15 @@ def api_generate():
         asyncio.run_coroutine_threadsafe(
             db.mark_free_used(user_id), loop
         ).result(timeout=5)
+
+        # Get the trial video URL for this slot
+        video_url = ""
+        if slot:
+            preset = asyncio.run_coroutine_threadsafe(
+                db.get_preset_by_slot(int(slot)), loop
+            ).result(timeout=5)
+            if preset:
+                video_url = preset.get("video_url", "")
 
         # Notify user via bot that free try was used
         msg = (
@@ -172,6 +194,7 @@ def api_generate():
         return jsonify({
             "status": "ok",
             "message": "ቪዲዮ ትዕዛዝ ደርሷል! ሲጠናቀቅ በ Telegram እናሳውቅዎታል።",
+            "video_url": video_url,  # demo video for free try
         })
 
     if status == "paid":
